@@ -1,0 +1,13 @@
+{
+  "name": "qa",
+  "order": 3,
+  "role": "Проверяющий",
+  "project": "practice-qa",
+  "provider": "anthropic",
+  "status": "active",
+  "repo": "{{PROJECTS}}/practice-qa",
+  "sees": ["dev", "docs"],
+  "build_tools": "Bash({{PYTHON}}:*)",
+  "test_hint": "запуск тестов приложения dev ({{PYTHON}} -m unittest в его папке)",
+  "notes": "проверяет работу dev и docs, ведёт свой список проверок; чужой код читает и запускает, не правит; не пушит"
+}

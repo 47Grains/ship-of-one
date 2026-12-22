@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Ставит хук Пульта (pm-inbox-hook) в окна управляющих этой машины — на любой машине одинаково.
+
+Кому: директору компании (папка экземпляра компании, если эта машина — машина директора, настройка
+director_machine, по умолчанию mac) и тем управляющим из реестра, которые явно помечены как окно с Пультом
+(поле pult_window: true) и живут на этой машине — кроме управляющих в режиме «только вопросы» (их папки —
+чужие репозитории, туда ничего не пишем). Остальные управляющие (поле manages без pult_window) — агенты демона,
+их окна директорскими не считаются: хук им не ставится и самодиагностика его не требует.
+Что: события SessionStart и UserPromptSubmit в <папка>/.claude/settings.local.json (файл машины, не в git):
+окно при старте само включает слежку за Пультом и закрытиями задач, при каждом сообщении — сверка.
+Чужие хуки и настройки не трогаются, перед записью — копия .bak-<время>, повтор ничего не меняет.
+  install-director-hook            поставить всем управляющим этой машины
+  install-director-hook --check    показать, у кого стоит
+  install-director-hook --remove   убрать
+"""
+import json
+import os
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from company import company_root, setting  # noqa: E402
+from i18n import t  # noqa: E402  тексты — orchestrator/locales, ключи hook.* и dirhook.*
+
+# Консоль Windows (cp1251/cp866) не знает части символов — печатаем в utf-8, не падаем на значках
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
+HOOK = HERE / "pm-inbox-hook"
+MARK = "pm-inbox-hook"
+EVENTS = ("SessionStart", "UserPromptSubmit")
+MACHINE = os.environ.get("ORCH_MACHINE", "windows" if os.name == "nt" else "mac")
+
+
+def targets():
+    root = company_root()
+    director = setting("director", "director")
+    out = []
+    if setting("director_machine", "mac") == MACHINE:
+        out.append((director, root, None))
+    for f in sorted((root / "agents").glob("*.json")):
+        try:
+            e = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (e.get("manages") and e.get("pult_window") is True and e.get("machine", "mac") == MACHINE and e.get("status", "active") == "active"
+                and e.get("tasks") != "questions" and e.get("repo")):
+            out.append((e.get("name") or f.stem, Path(os.path.expanduser(e["repo"])), e.get("name") or f.stem))
+    return out
+
+
+def command(who):
+    return f'"{Path(sys.executable).as_posix()}" "{HOOK.as_posix()}"' + (f" --who {who}" if who else "")
+
+
+def load(p):
+    try:
+        return json.loads(p.read_text(encoding="utf-8-sig")) if p.exists() else {}
+    except ValueError:
+        return None
+
+
+def has(data, ev):
+    return any(MARK in str(h.get("command", "")) for g in (data or {}).get("hooks", {}).get(ev, [])
+               for h in g.get("hooks", []))
+
+
+def save(p, data):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists():
+        shutil.copy2(p, p.with_name(f"{p.name}.bak-{datetime.now():%Y%m%d-%H%M%S}"))
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(p)
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    for name, folder, who in targets():
+        if not folder.exists():
+            print(t("dirhook.no_folder", name=name, folder=folder))
+            continue
+        shared, local = folder / ".claude" / "settings.json", folder / ".claude" / "settings.local.json"
+        sd, ld = load(shared), load(local)
+        if ld is None:
+            print(t("dirhook.bad_json", name=name, path=local))
+            continue
+        present = {ev: has(sd, ev) or has(ld, ev) for ev in EVENTS}
+        if mode == "--check":
+            print(f"{name}: " + ", ".join(f"{ev} {t('hook.state_on') if present[ev] else t('hook.state_off')}" for ev in EVENTS))
+            continue
+        if mode == "--remove":
+            hooks = ld.get("hooks", {})
+            changed = False
+            for ev in EVENTS:
+                for g in hooks.get(ev, []):
+                    n = len(g.get("hooks", []))
+                    g["hooks"] = [h for h in g.get("hooks", []) if MARK not in str(h.get("command", ""))]
+                    changed |= len(g["hooks"]) != n
+                if ev in hooks:
+                    hooks[ev] = [g for g in hooks[ev] if g.get("hooks")]
+                    if not hooks[ev]:
+                        del hooks[ev]
+            if changed:
+                save(local, ld)
+            print(t("dirhook.removed" if changed else "dirhook.nothing_remove", name=name)
+                  + (" " + t("dirhook.manual") if any(has(sd, ev) for ev in EVENTS) else ""))
+            continue
+        missing = [ev for ev in EVENTS if not present[ev]]
+        if not missing:
+            print(t("dirhook.already", name=name))
+            continue
+        for ev in missing:
+            ld.setdefault("hooks", {}).setdefault(ev, []).append(
+                {"hooks": [{"type": "command", "command": command(who), "timeout": 10}]})
+        save(local, ld)
+        print(t("dirhook.installed", name=name, events=", ".join(missing), path=local))
+
+
+if __name__ == "__main__":
+    main()

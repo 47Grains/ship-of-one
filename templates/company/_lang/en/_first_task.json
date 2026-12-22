@@ -1,0 +1,13 @@
+{
+  "id": "practice-01",
+  "from": "director",
+  "to": "dev",
+  "type": "build",
+  "created_at": "{{NOW}}",
+  "status": "pending",
+  "instruction": "Trial task: check that the company works. In this repository (practice-app), add a function farewell(name) to greet.py that returns “Goodbye, <name>!”, and a test for it in test_greet.py. Run {{PYTHON}} -m unittest — all tests must pass. Commit in a single commit and close the task with a result of two or three lines: what was added and how it was checked. Change nothing else.",
+  "payload": {
+    "title": "Trial task: farewell() in practice-app",
+    "max_turns": 25
+  }
+}

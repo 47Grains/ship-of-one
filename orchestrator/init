@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Создать учебную компанию из шаблона templates/company/ в указанной папке.
+
+    orchestrator/init <папка> [--name "Название"] [--lang ru|en|uk] [--no-git]
+
+Что создаётся:
+  <папка>/CLAUDE.md          директор компании: как ставить задачи, как проверять, кто пушит
+  <папка>/sho1/company.json  настройки компании (хранилище задач — sqlite, трекера и Linear нет;
+                             language — язык текстов: ru, en или uk)
+  <папка>/agents/            реестр: три учебных агента — dev, docs, qa
+  рядом с папкой компании    три маленьких учебных git-репозитория (practice-app, practice-docs, practice-qa),
+                             в каждом один коммит и хук pre-push
+  первая пробная задача      в очереди у dev (id practice-01): добавить функцию и тест, несколько ходов
+  настройки машины           файл company.json в папке настроек машины получает root = эта компания,
+                             если root там ещё не задан; задан другой — не трогается, печатается, что делать
+
+Повторный запуск безопасен: существующие файлы, репозитории, задача и настройки не перезаписываются,
+добавляется только недостающее. Папка не пуста и это не компания, созданная init, — отказ, ничего не создано.
+Никакой трекер, шина и автозапуск не настраиваются: компания работает на одной машине.
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import daemonctl  # noqa: E402
+import company  # noqa: E402  (подмена кодировки консоли — при импорте)
+import i18n  # noqa: E402
+import repohook  # noqa: E402
+import taskstore  # noqa: E402
+from i18n import t  # noqa: E402
+
+# Консоль Windows (cp1251/cp866) не знает части символов — печатаем в utf-8, не падаем на значках
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
+FRAMEWORK = company.FRAMEWORK
+TEMPLATE = FRAMEWORK / "templates" / "company"
+MACHINE = os.environ.get("ORCH_MACHINE", "windows" if os.name == "nt" else "mac")   # как у демона
+TEXT_SUFFIXES = {".md", ".json", ".py", ".txt"}
+
+
+def python_command(machine=None):
+    """Команда Python этой машины для шаблонов ({{PYTHON}}): на Windows python3 — заглушка Магазина (код 49),
+    там работает `python` (как в daemonctl.command); на Mac и Linux — python3."""
+    return "python" if (machine or MACHINE) == "windows" else "python3"
+GITIGNORE_RULES = "orchestrator/\nshared/\n.claude/settings.local.json\n"
+
+
+def die(msg):
+    sys.exit("init: " + msg)
+
+
+def subst(text, values):
+    for k, v in values.items():
+        text = text.replace("{{" + k + "}}", v)
+    return text
+
+
+def write_new(dst, text):
+    """Пишет файл, только если его нет. True — создан."""
+    if dst.exists():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(text, encoding="utf-8", newline="\n")
+    return True
+
+
+def overlay_dir(lang, *parts):
+    """Папка с переводом шаблона: templates/company/_lang/<язык>/<parts>. Для ru (и если папки нет) — None."""
+    if lang in (None, "ru"):
+        return None
+    d = TEMPLATE.joinpath("_lang", lang, *parts)
+    return d if d.is_dir() else None
+
+
+def localized(path, src, overlay):
+    """Файл шаблона на языке компании: такой же путь в папке перевода, если там он есть, иначе исходный."""
+    if overlay is not None:
+        alt = overlay / path.relative_to(src)
+        if alt.is_file():
+            return alt
+    return path
+
+
+def copy_tree(src, dst, values, skip_prefix="_", overlay=None):
+    """Копирует дерево шаблона с подстановкой, не трогая существующее. Возвращает список созданных файлов.
+    overlay — папка перевода: файлы из неё заменяют одноимённые (код и неизменяемые файлы переводить не нужно)."""
+    made = []
+    for p in sorted(src.rglob("*")):
+        rel = p.relative_to(src)
+        if p.is_dir() or any(part.startswith(skip_prefix) for part in rel.parts):
+            continue
+        if p.suffix in TEXT_SUFFIXES:
+            ok = write_new(dst / rel, subst(localized(p, src, overlay).read_text(encoding="utf-8"), values))
+        else:
+            ok = not (dst / rel).exists()
+            if ok:
+                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(p, dst / rel)
+        if ok:
+            made.append(rel.as_posix())
+    return made
+
+
+def git_commit(repo, message):
+    ident = ["-c", "user.name=Ship of One", "-c", "user.email=init@ship-of-one.invalid"]
+    code, out = repohook.git(repo, "add", "-A")
+    if code == 0:
+        code, out = repohook.git(repo, *ident, "commit", "-q", "-m", message)
+    if code != 0:
+        die(t("init.err.git", repo=repo, out=out))
+
+
+def make_practice_repo(src, dst, values, lang=None):
+    """Учебный репозиторий: файлы, git init, один коммит, хук. Существующий репозиторий не трогает."""
+    if (dst / ".git").exists():
+        return t("init.repo.exists")
+    dst.mkdir(parents=True, exist_ok=True)
+    copy_tree(src, dst, values, overlay=overlay_dir(lang, "_projects", src.name))
+    code, out = repohook.git(dst, "init", "-q", "-b", "main")
+    if code != 0:   # старый git без -b
+        code, out = repohook.git(dst, "init", "-q")
+        if code != 0:
+            die(t("init.err.git_init", dst=dst, out=out))
+    git_commit(dst, t("init.commit.practice"))
+    return t("init.repo.created")
+
+
+def machine_config_step(target):
+    """Прописывает компанию в файл настроек машины, если root там не задан. Возвращает строки для отчёта."""
+    cfg_path = company.CONFIG
+    cfg = {}
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(cfg, dict):
+                raise ValueError(t("init.machine.not_object"))
+        except (OSError, ValueError) as exc:
+            return [t("init.machine.unreadable", path=cfg_path, exc=exc),
+                    t("init.machine.unreadable_fix", target=target)]
+    root = cfg.get("root")
+    if root and company._same_dir(root, target):
+        return [t("init.machine.same", path=cfg_path)]
+    if root:
+        return [t("init.machine.other", root=root, path=cfg_path),
+                t("init.machine.other_how1", target=target),
+                t("init.machine.other_how2", path=cfg_path)]
+    cfg["root"] = str(target)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return [t("init.machine.written", path=cfg_path)]
+
+
+def main():
+    # --lang нужен ещё до разбора остальных аргументов: справка и сообщения об ошибках — на этом языке
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--lang", choices=i18n.LANGS)
+    i18n.set_lang(pre.parse_known_args()[0].lang)
+    ap = argparse.ArgumentParser(description=t("init.help.description"), formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("folder", help=t("init.help.folder"))
+    ap.add_argument("--name", help=t("init.help.name"))
+    ap.add_argument("--lang", choices=i18n.LANGS, help=t("init.help.lang"))
+    ap.add_argument("--no-git", action="store_true", help=t("init.help.no_git"))
+    a = ap.parse_args()
+
+    if not TEMPLATE.is_dir():
+        die(t("init.err.template", path=TEMPLATE))
+    target = Path(os.path.expanduser(a.folder)).resolve()
+    projects = target.parent
+    lang = a.lang or i18n.current(root=target)   # ORCH_LANG, файл машины, язык уже созданной компании, иначе ru
+    i18n.set_lang(lang)
+    code, out = repohook.git(Path.cwd(), "--version")
+    if code != 0:
+        die(t("init.err.git_missing"))
+
+    # --- проверки до первой записи ---
+    is_ours = (target / "sho1" / "company.json").is_file()
+    if target.exists():
+        if not target.is_dir():
+            die(t("init.err.not_dir", target=target))
+        if not is_ours and any(target.iterdir()):
+            kind = t("init.err.foreign") if (target / "agents").exists() else t("init.err.not_empty")
+            die(t("init.err.choose", kind=kind))
+    values = {"NAME": a.name or target.name, "ROOT": target.as_posix(), "PROJECTS": projects.as_posix(),
+              "FRAMEWORK": FRAMEWORK.as_posix(), "MACHINE": MACHINE, "LANG": lang, "PYTHON": python_command()}
+    repos = sorted(p for p in (TEMPLATE / "_projects").iterdir() if p.is_dir())
+    for r in repos:
+        d = projects / r.name
+        if d.exists() and not (d / ".git").exists() and (not d.is_dir() or any(d.iterdir())):
+            die(t("init.err.sibling", d=d))
+
+    # --- создание ---
+    report = []
+    target.mkdir(parents=True, exist_ok=True)
+    made = copy_tree(TEMPLATE, target, values, overlay=overlay_dir(lang))
+    report.append(t("init.report.files_made", n=len(made)) if made else t("init.report.files_none"))
+    for r in repos:
+        report.append(t("init.report.repo", path=projects / r.name, state=make_practice_repo(r, projects / r.name, values, lang)))
+        status, msg = repohook.install_pre_push(projects / r.name)
+        if status == "skipped":
+            report.append("! " + msg)
+
+    if not a.no_git:
+        inside = repohook.git(target, "rev-parse", "--git-dir")[0] == 0
+        if not inside:
+            write_new(target / ".gitignore", t("init.gitignore.comment") + "\n" + GITIGNORE_RULES)
+            repohook.git(target, "init", "-q", "-b", "main")
+            git_commit(target, t("init.commit.company"))
+            report.append(t("init.report.git"))
+
+    # очередь: папки агентов и пробная задача (один раз)
+    store = taskstore.open_store(root=target, machine=MACHINE)
+    for f in sorted((target / "agents").glob("*.json")):
+        store.ensure_agent(json.loads(f.read_text(encoding="utf-8"))["name"])
+    first = json.loads(subst(localized(TEMPLATE / "_first_task.json", TEMPLATE, overlay_dir(lang)).read_text(encoding="utf-8"),
+                             {"NOW": taskstore.now_iso(), "PYTHON": values["PYTHON"]}))
+    if store.exists(first["id"]):
+        report.append(t("init.report.task_exists", id=first["id"]))
+    else:
+        store.create(first)
+        report.append(t("init.report.task_made", id=first["id"]))
+
+    report += machine_config_step(target)
+    fw = FRAMEWORK.as_posix()
+    print(t("init.report.company", name=values["NAME"], target=target))
+    for line in report:
+        print("  " + line)
+    if repohook.gitleaks_missing():
+        print(t("init.report.gitleaks"))
+    print(daemonctl.tt("init.next", "init.next_win", fw=fw, target=target) if os.name != "nt"
+          else daemonctl.tt("init.next", "init.next_win", target=target))
+
+
+if __name__ == "__main__":
+    main()

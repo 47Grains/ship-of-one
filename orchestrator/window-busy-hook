@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Отметка «окно работает» для Пульта.
+
+Пульт цветом показывает только задачи демона; работу, которую владелец даёт прямо в окне агента,
+демон не видит. Этот хук стоит в пользовательских настройках Claude Code (~/.claude/settings.json)
+и срабатывает в каждом окне на этой машине:
+  UserPromptSubmit — окно начало работать: пишет отметку;
+  Stop             — ответ закончен: снимает отметку;
+  SessionEnd       — окно закрыто: снимает отметку.
+Отметки — ~/.config/company-daemon/windows-busy/<session_id>.json (вне репозиториев):
+{"cwd", "since", "pid"} — pid процесса claude, чтобы Пульт не считал окно, которое упало.
+Сессии, запущенные демоном (ORCH_TASK в окружении), не отмечаются — их Пульт считает сам.
+Хук ничего не выводит и не падает: любая ошибка — молча.
+"""
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+if os.name == "nt":
+    DIR = Path(os.environ.get("APPDATA", Path.home())) / "company-daemon" / "windows-busy"
+else:
+    DIR = Path.home() / ".config" / "company-daemon" / "windows-busy"
+
+
+def claude_pid():
+    """Ближайший предок-процесс claude (хук запускается через оболочку, она сразу выходит)."""
+    if os.name == "nt":
+        return None
+    pid = os.getppid()
+    for _ in range(6):
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                                 capture_output=True, text=True, timeout=3, encoding="utf-8", errors="replace").stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if not out:
+            return None
+        ppid, comm = out.split(None, 1)
+        if os.path.basename(comm).startswith("claude"):
+            return pid
+        pid = int(ppid)
+    return None
+
+
+def main():
+    if os.environ.get("ORCH_TASK"):
+        return
+    try:
+        sys.stdin.reconfigure(encoding="utf-8")        # Windows: по умолчанию cp1251
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        hook = json.load(sys.stdin)
+    except ValueError:
+        return
+    sid, event = hook.get("session_id"), hook.get("hook_event_name")
+    if not sid or "/" in sid or "\\" in sid:
+        return
+    path = DIR / f"{sid}.json"
+    if event == "UserPromptSubmit":
+        DIR.mkdir(parents=True, exist_ok=True)
+        old = {}
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        rec = {"cwd": hook.get("cwd") or os.getcwd(),
+               "since": old.get("since") or datetime.now().astimezone().isoformat(timespec="seconds"),
+               "pid": old.get("pid") or claude_pid()}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    elif event in ("Stop", "SessionEnd"):
+        path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass

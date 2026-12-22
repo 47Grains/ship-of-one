@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Хук сессии pm: новые сообщения Пульта для Mac — в контекст pm.
+
+Сессию Claude нельзя разбудить извне: она отвечает, только когда ей пишут. Поэтому при каждом сообщении
+владельца (UserPromptSubmit) и при старте окна (SessionStart) хук показывает pm входящие сообщения Пульта,
+пришедшие с прошлого раза: в любом окне директора письмо директора филиала не висит непрочитанным, пока
+владелец сам не спросит. Показанное директору хук отмечает на Пульте прочитанным,
+кроме адресованного владельцу («… → владелец»).
+
+Кроме сообщений — закрытия задач на обеих машинах (журналы log.jsonl директора и шины): директор знает
+обо всех задачах; свои задачи (from = директор) — с итогом агента.
+
+Окно любого управляющего: директора компании (по умолчанию) или директора филиала (`--who <имя>`).
+Директор компании видит закрытия всех задач; другой управляющий — своих задач и задач своих агентов (manages).
+
+Слежка (`--watch <session_id>`): тот же разбор раз в N секунд (настройка компании director_watch.interval,
+по умолчанию 30), печатает только новое — для инструмента Monitor: каждая строка будит окно. При старте окна
+(SessionStart) хук велит окну включить слежку самому. В задачах демона (ORCH_TASK) хук молчит.
+
+Одно дежурное окно на управляющего и машину: роль и общее «что показано» — в
+orchestrator/pm-inbox/duty-<кто>.json (не в git). Окно держит роль, пока живо (отметка от слежки и от сообщений в
+окне, 10 минут); закрыли — роль берёт следующее окно, где написали. Не дежурное окно молчит, при старте — одна короткая
+строка. Явная передача: `--take <session_id>`. Слежка живёт 30 минут и сама завершается, когда роль у другого окна.
+Новая роль видит сообщения за последние 3 часа. Хук не падает: любая ошибка — молча, без вывода.
+"""
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "tray"))
+sys.path.insert(0, str(HERE))
+from company import company_root  # noqa: E402  экземпляр компании
+import taskstore  # noqa: E402  задачи — только через него
+import i18n  # noqa: E402
+from i18n import t  # noqa: E402
+STATE_DIR = company_root() / "orchestrator" / "pm-inbox"
+FIRST_LOOKBACK = timedelta(hours=3)
+MAX_TEXT = 1500
+# «… → владелец» (ru), «→ owner» (en), «→ власник» (uk): основа слова на любом языке (ключ pmhook.owner_stem)
+TO_OWNER = re.compile("→\\s*(?:" + "|".join(re.escape(w) for w in i18n.variants("pmhook.owner_stem")) + ")", re.I)
+CLOSED = ("completed", "blocked", "failed", "cancelled")
+MARK = {"completed": "✓", "blocked": "⛔", "failed": "✗", "cancelled": "–"}
+MAX_RESULT = 500
+
+
+def _ts(s):
+    try:
+        return datetime.fromisoformat(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def task_result(root, bus, entry):
+    """Итог агента по задаче: поле result закрытого файла (Mac) или начало answers/<id>.md (шина)."""
+    tid, to = entry.get("task_id", ""), entry.get("to", "")
+    stores = [taskstore.bus_store(root, bus)]          # шина — всегда файлы
+    try:
+        stores.insert(0, taskstore.open_store(root, taskstore.machine_name(), bus, readonly=True))   # хранилище машины, как у демона
+    except (taskstore.TaskError, OSError):
+        stores.insert(0, taskstore.FileStore(root / "shared" / "handoff" / "inbox", root / "shared" / "handoff" / "log.jsonl"))
+    for store in stores:
+        try:
+            r = (store.get(tid, to=to) or {}).get("result")
+        except Exception:   # битая база или файл — итог из других источников
+            r = None
+        if r:
+            return str(r)
+    for ans in (root / "shared" / "handoff" / "answers" / f"{tid}.md", bus / "answers" / f"{tid}.md"):
+        try:
+            return " ".join(ans.read_text(encoding="utf-8", errors="replace").split())
+        except OSError:
+            continue
+    return ""
+
+
+def managers(root):
+    """Управляющие (директора филиалов, PM групп): в реестре есть manages. Их итоги директор читает целиком."""
+    out = set()
+    for f in (root / "agents").glob("*.json"):
+        try:
+            if json.loads(f.read_text(encoding="utf-8")).get("manages"):
+                out.add(f.stem)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def closed_tasks(root, bus, since, director, who=None):
+    """Закрытия задач после since в журналах директора и шины (без повторов), старые сверху."""
+    seen, out = set(), []
+    my_agents = set()
+    if who and who != director:
+        try:
+            my_agents = set(json.loads((root / "agents" / f"{who}.json").read_text(encoding="utf-8")).get("manages", []))
+        except (OSError, ValueError):
+            pass
+    me = who or director
+    for log, where in ((root / "shared" / "handoff" / "log.jsonl", "Mac"), (bus / "log.jsonl", "Windows")):
+        try:
+            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            ts = _ts(e.get("ts"))
+            key = (e.get("task_id"), e.get("status"))
+            if not ts or ts <= since or (e.get("status") not in CLOSED and not taskstore.is_resolution(e)) \
+                    or key in seen:
+                continue
+            if (who and who != director and e.get("from") != who and e.get("to") != who
+                    and e.get("to") not in my_agents):
+                continue
+            seen.add(key)
+            out.append((ts, where, e))
+    out.sort(key=lambda x: x[0])
+    mgr = managers(root)
+    lines = []
+    for ts, where, e in out:
+        if taskstore.is_resolution(e):          # разбор директором: сначала кто, что и почему, потом прежний отчёт
+            lines.append(f"⚖ {ts.strftime('%H:%M')} ({where}) " + "\n".join(taskstore.resolution_lines(e)))
+            continue
+        mine = e.get("from") == me or (me == director and e.get("from") == "pm")
+        head = t("pmhook.head", mark=MARK.get(e['status'], '•'), hm=ts.strftime('%H:%M'), to=e.get('to'), where=where,
+                 status=e['status'], task_id=e.get('task_id'), sender=e.get('from'))
+        if mine:
+            r = task_result(root, bus, e)
+            r = r if len(r) <= MAX_RESULT else r[:MAX_RESULT] + "…"
+            head = t("pmhook.mine") + head + (t("pmhook.result", r=r) if r else "")
+        elif e.get("to") in mgr:   # отчёт управляющего: первая строка итога — для директора
+            r = task_result(root, bus, e)
+            r = r if len(r) <= 300 else r[:300] + "…"
+            head += f" — {r}" if r else ""
+        lines.append(head)
+    return lines, (max(x[0] for x in out) if out else None)
+
+
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv and sys.argv.index(name) + 1 < len(sys.argv) else None
+
+
+def watch_command(sid, who):
+    py = Path(sys.executable).as_posix()
+    tail = f" --who {who}" if who else ""
+    return f'"{py}" "{Path(__file__).resolve().as_posix()}" --watch {sid}{tail}'
+
+
+def take_command(sid, who):
+    py = Path(sys.executable).as_posix()
+    tail = f" --who {who}" if who else ""
+    return f'"{py}" "{Path(__file__).resolve().as_posix()}" --take {sid}{tail}'
+
+
+def monitor_instruction(sid, who, me):
+    return t("pmhook.monitor", cmd=watch_command(sid, who), me=me)
+
+
+# ---------- дежурное окно: Пульт на машине ведёт одно окно управляющего ----------
+# Роль (дежурство) — на управляющего (--who, по умолчанию директор компании) и на машину: файл
+# orchestrator/pm-inbox/duty-<кто>.json (не в git). В нём: окно-держатель, отметка его жизни (от слежки и от
+# сообщений в окне), отметка слежки и общее для роли «что показано» (last, tasks_last) — при передаче роли
+# ничего не теряется и не показывается дважды. Любое изменение — под замком-файлом (O_EXCL): два окна
+# одновременно дежурными не становятся.
+
+DUTY_GRACE = 600       # окно живо, пока отметка не старше (с): слежка перезапускается, короткий перерыв роль не отнимает
+WATCH_STALE = 120      # слежка считается погасшей, если её отметка старше (интервал слежки — 30 с)
+ASK_EVERY = 300        # не чаще раза в 5 минут просить окно-держатель перезапустить слежку
+WATCH_LIFE = 1800      # слежка живёт 30 минут и перезапускается
+LOCK_WAIT = 5.0
+LOCK_STALE = 15.0
+
+
+def _safe(s):
+    return "".join(c for c in str(s or "") if c.isalnum() or c in "-_")[:80]
+
+
+def duty_file(me):
+    return STATE_DIR / f"duty-{_safe(me)}.json"
+
+
+class duty_lock:
+    """Атомарный замок роли: создание файла с O_EXCL (одинаково на Mac и Windows); осиротевший — снимается."""
+
+    def __init__(self, me):
+        self.path = STATE_DIR / f"duty-{_safe(me)}.lock"
+
+    def __enter__(self):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        t0 = time.time()
+        while True:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.close(fd)
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > LOCK_STALE:
+                        self.path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    continue
+                if time.time() - t0 > LOCK_WAIT:
+                    raise TimeoutError(t("pmhook.lock_busy"))
+                time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        self.path.unlink(missing_ok=True)
+        return False
+
+
+def read_duty(me):
+    try:
+        d = json.loads(duty_file(me).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_duty(me, d):
+    # вызывается только под duty_lock: читатели файла тоже под ним, подмена файла не нужна
+    duty_file(me).write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+def seed_shown(now):
+    """«Что показано» для новой роли: по самому свежему состоянию окон прежней версии, иначе — последние 3 часа."""
+    last = tlast = None
+    for f in STATE_DIR.glob("*.json"):
+        if f.name.startswith("duty-"):
+            continue
+        try:
+            st = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        v = _ts(st.get("last"))
+        if v and (last is None or v > last):
+            last = v
+        v = _ts(st.get("tasks_last"))
+        if v and (tlast is None or v > tlast):
+            tlast = v
+    base = now - FIRST_LOOKBACK
+    return (last or base).isoformat(), (tlast or last or base).isoformat()
+
+
+def is_live(d, now, grace):
+    alive = _ts(d.get("alive_at"))
+    return bool(d.get("session")) and alive is not None and (now - alive).total_seconds() < grace
+
+
+def setting_grace():
+    try:
+        from company import setting
+        return int(setting("director_duty.grace", DUTY_GRACE))
+    except Exception:
+        return DUTY_GRACE
+
+
+def take(sid, who):
+    """Явная передача роли окну sid (команда --take): прежнее окно умолкает, его слежка кончается сама."""
+    try:
+        from company import setting
+        director = setting("director", "coo")
+    except Exception:
+        director = "coo"
+    me = who or director
+    sid = _safe(sid)
+    if not sid:
+        print(t("pmhook.take_need"))
+        return 2
+    now = datetime.now().astimezone()
+    with duty_lock(me):
+        d = read_duty(me)
+        prev = d.get("session")
+        if "last" not in d:
+            d["last"], d["tasks_last"] = seed_shown(now)
+        d.update({"session": sid, "alive_at": now.isoformat(), "watch_at": None, "asked_at": now.isoformat(),
+                  "taken_at": now.isoformat()})
+        write_duty(me, d)
+    if prev and prev != sid:
+        print(t("pmhook.take_done_prev", me=me, sid=sid, prev=prev))
+    else:
+        print(t("pmhook.take_done", me=me, sid=sid))
+    print(monitor_instruction(sid, who, me))
+    return 0
+
+
+def main(hook=None):
+    """Разбор для окна. Возвращает False, если окно не дежурное (слежка такого окна должна завершиться)."""
+    import messages as M
+    if os.environ.get("ORCH_TASK"):
+        return True
+    if hook is None:
+        try:
+            hook = json.load(sys.stdin)
+        except ValueError:
+            hook = {}
+    sid = "".join(c for c in str(hook.get("session_id") or "nosession") if c.isalnum() or c in "-_")[:80]
+    event = hook.get("hook_event_name")
+    try:
+        from company import setting
+        director = setting("director", "coo")
+    except Exception:
+        director = "coo"
+    who = arg("--who")
+    me = who or director
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    now = datetime.now().astimezone()
+    grace = setting_grace()
+    root = company_root()
+    ask = False
+    with duty_lock(me):
+        d = read_duty(me)
+        holder = d.get("session")
+        if holder != sid and is_live(d, now, grace):
+            # дежурит другое окно: ни сообщений, ни закрытий, ни слежки; при старте — одна короткая строка
+            if event == "SessionStart" and sid != "nosession":
+                print(t("pmhook.other_window", holder=holder, cmd=take_command(sid, who)))
+            return False
+        # роль свободна, осиротела (окно закрыли — отметки нет дольше grace) или уже наша
+        if holder != sid:
+            d["watch_at"], d["asked_at"] = None, None
+        d["session"] = sid
+        d["alive_at"] = now.isoformat()
+        if event == "Watch":
+            d["watch_at"] = now.isoformat()
+        if "last" not in d:
+            d["last"], d["tasks_last"] = seed_shown(now)
+        watch_at = _ts(d.get("watch_at"))
+        asked = _ts(d.get("asked_at"))
+        if event in ("SessionStart", "UserPromptSubmit") and sid != "nosession" \
+                and (watch_at is None or (now - watch_at).total_seconds() > WATCH_STALE) \
+                and (asked is None or (now - asked).total_seconds() > ASK_EVERY):
+            ask = True
+            d["asked_at"] = now.isoformat()
+        last = _ts(d.get("last")) or now - FIRST_LOOKBACK
+        tlast = _ts(d.get("tasks_last")) or last
+        fresh = []
+        for m in M.all_messages():
+            try:
+                ts = datetime.fromisoformat(m["ts"])
+            except (KeyError, ValueError):
+                continue
+            # время сообщений — до секунды: на границе «показано» сверяем ещё и id, чтобы не потерять сообщение той же секунды
+            if (ts > last or (ts == last and m.get("id") not in (d.get("last_ids") or []))) \
+                    and M.incoming(m) and m.get("from") != me:
+                fresh.append(m)
+        newest = max([last] + [datetime.fromisoformat(m["ts"]) for m in fresh])
+        edge = [m["id"] for m in fresh if datetime.fromisoformat(m["ts"]) == newest]
+        d["last_ids"] = edge + ((d.get("last_ids") or []) if newest == last else [])
+        tasks, tnewest = closed_tasks(root, M.BUS, tlast, director, who)
+        d["last"], d["tasks_last"] = newest.isoformat(), (tnewest or tlast).isoformat()
+        write_duty(me, d)
+    if ask:
+        print(monitor_instruction(sid, who, me))
+    for old in STATE_DIR.glob("*.json"):   # состояние окон прежней версии: старше недели
+        if not old.name.startswith("duty-") and time.time() - old.stat().st_mtime > 7 * 86400:
+            old.unlink(missing_ok=True)
+    if tasks:
+        print(t("pmhook.tasks_head", n=len(tasks)))
+        print("\n".join(tasks))
+    if not fresh:
+        return True
+    lines = [t("pmhook.msgs_head", machine=M.MACHINE, me=me, n=len(fresh))]
+    for m in fresh:
+        text = str(m.get("text", ""))
+        text = text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + t("pmhook.msg_full", id=m["id"])
+        lines.append(f"• {m['ts'][5:16].replace('T', ' ')} {m.get('from')} ({m.get('machine')}) [{m['id']}]: {text}")
+    print("\n".join(lines))
+    # Прочитанное директором гасится на Пульте: владельцу не нужно читать его второй раз. Остаются непрочитанными только адресованные владельцу («… → владелец»): их директор лишь пересказывает.
+    M.mark_seen([m["id"] for m in fresh if not TO_OWNER.search(str(m.get("text", ""))[:120])])
+    return True
+
+
+def watch(sid):
+    """Слежка для Monitor: тот же разбор каждые N секунд с id окна; вывод — сразу, построчно. Живёт 30 минут
+    (потом окно перезапускает её) и сама завершается, как только Пульт ведёт другое окно — без сообщения."""
+    try:
+        from company import setting
+        interval = int(setting("director_watch.interval", 30))
+    except Exception:
+        interval = 30
+    hook = {"session_id": sid, "hook_event_name": "Watch"}
+    deadline = time.time() + WATCH_LIFE
+    while time.time() < deadline:
+        try:
+            if main(dict(hook)) is False:
+                return
+            sys.stdout.flush()
+        except Exception as exc:
+            print(t("pmhook.watch_err", exc=repr(exc)), flush=True)
+        time.sleep(max(10, interval))
+
+
+def _utf8_streams(line_buffering=False):
+    """Хук читает JSON Claude Code и печатает ему JSON в utf-8; на Windows по умолчанию cp1251/cp866."""
+    for stream, kw in ((sys.stdin, {}), (sys.stdout, {"line_buffering": line_buffering}), (sys.stderr, {})):
+        try:
+            stream.reconfigure(encoding="utf-8", **({"errors": "replace"} if stream is not sys.stdin else {}), **kw)
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+if __name__ == "__main__":
+    _utf8_streams(line_buffering="--watch" in sys.argv)
+    if "--take" in sys.argv:
+        sys.exit(take(arg("--take") or "", arg("--who")))
+    elif "--watch" in sys.argv:
+        watch(arg("--watch") or "nosession")
+    else:
+        try:
+            main()
+        except Exception:
+            pass

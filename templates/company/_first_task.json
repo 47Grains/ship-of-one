@@ -1,0 +1,13 @@
+{
+  "id": "practice-01",
+  "from": "director",
+  "to": "dev",
+  "type": "build",
+  "created_at": "{{NOW}}",
+  "status": "pending",
+  "instruction": "Пробная задача: проверить, что компания работает. В этом репозитории (practice-app) в greet.py добавь функцию farewell(name), которая возвращает «До свидания, <имя>!», и тест на неё в test_greet.py. Запусти {{PYTHON}} -m unittest — все тесты должны пройти. Закоммить одним коммитом и закрой задачу с итогом в две-три строки: что добавлено и чем проверено. Больше ничего не меняй.",
+  "payload": {
+    "title": "Пробная задача: farewell() в practice-app",
+    "max_turns": 25
+  }
+}

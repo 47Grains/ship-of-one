@@ -1,0 +1,13 @@
+{
+  "name": "dev",
+  "order": 1,
+  "role": "Розробник",
+  "project": "practice-app",
+  "provider": "anthropic",
+  "status": "active",
+  "repo": "{{PROJECTS}}/practice-app",
+  "sees": [],
+  "build_tools": "Bash({{PYTHON}}:*)",
+  "test_hint": "тести того, що змінював ({{PYTHON}} -m unittest)",
+  "notes": "пише та виправляє код навчального застосунку; перевіряє тестами; не пушить"
+}

@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Задачи агентов из командной строки — всё через taskstore (не через папки inbox).
+
+    orchestrator/tasks create --file задача.json        создать задачу (или JSON со стандартного ввода: --file -)
+    orchestrator/tasks create --to coder --from coo --type update-copy --instruction "…" [--payload '{"title": "…"}']
+                                                        id и created_at подставятся по текущим часам
+    orchestrator/tasks show <id>                        задача целиком и её записи в журнале
+    orchestrator/tasks list [--to А] [--status S] [--from А] [--since ISO] [--open] [--json]
+    orchestrator/tasks close <id> completed|failed --result "итог"
+    orchestrator/tasks block <id> --reason "что нужно от владельца" [--access-repo А --access-what … --access-why …]
+    orchestrator/tasks cancel <id> [--note "почему"]
+    orchestrator/tasks reopen <id> --note "почему"      blocked → pending: повтор после доступа или правки реестра
+    Заблокированную задачу (blocked) разбирает директор: cancel | close <id> completed | reopen — только с --note
+    (причина обязательна; причина блокировки сохраняется, итог дописывается). Агенту через MCP эти ходы закрыты.
+    Задача агента другой машины закрывается на машине-хозяине.
+    orchestrator/tasks mcp [--task <id>]                MCP-сервер tasks (stdio); с --task — только show, close, block по этой задаче
+    orchestrator/tasks where                            какое хранилище у этой машины и где оно
+    orchestrator/tasks import [--dry-run] [--json]      все файлы задач и log.jsonl — в базу sqlite (повтор ничего не дублирует)
+    orchestrator/tasks backup                           копия сейчас: проверка базы, поколения latest/hourly/daily, внешняя
+    orchestrator/tasks backup --status [--json]         время последней хорошей копии каждого поколения и внешней, папки
+    orchestrator/tasks backup <папка> [--keep N]        разовая копия в указанную папку, хранится N последних (14)
+    orchestrator/tasks config [offsite|backups <папка> | --unset]   папки копий в файле машины (только для этой компании)
+    orchestrator/tasks restore <файл копии>             восстановить базу из копии (демон остановлен; прежняя база — в сторону)
+
+Экземпляр компании — как у демона (ORCH_COMPANY или ~/.config/company-daemon/company.json).
+"""
+import argparse
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import taskstore  # noqa: E402
+import backups  # noqa: E402
+from i18n import t  # noqa: E402
+
+for _s in (sys.stdout, sys.stderr, sys.stdin):
+    try:
+        _s.reconfigure(encoding="utf-8")
+    except (AttributeError, OSError):
+        pass
+
+
+def say(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def do_import(a):
+    """Перенос файлов в базу. Источник — файловое хранилище этой машины, приёмник — sqlite (независимо от того,
+    какое хранилище выбрано сейчас: файлы остаются на месте, откат — store=files)."""
+    from company import company_root
+    root = company_root()
+    machine = taskstore.machine_name()
+    inbox, log, _ = taskstore.stores_for(root, machine)
+    src = taskstore.FileStore(inbox, log)
+    remote = taskstore.registry_remote(root, machine)
+    dst = taskstore.open_store(root=root, machine=machine, kind="sqlite", readonly=a.dry_run)
+    rep = dst.import_files(src, dry_run=a.dry_run, remote_agents=remote)
+    counts = dst.counts() if not a.dry_run else {}
+    if a.json:
+        say({**rep, "db_counts": counts})
+        return
+    word = t("tasks.import.word_dry") if a.dry_run else t("tasks.import.word_done")
+    print(t("tasks.import.summary", word=word, imported=len(rep['imported']), existing=len(rep['existing']),
+            errors=len(rep['errors']), conflicts=len(rep['conflicts'])))
+    print(t("tasks.import.journal", total=rep['events_total'], added=rep['events_added'])
+          + (t("tasks.import.journal_bad", n=len(rep['event_errors'])) if rep["event_errors"] else ""))
+    for e in rep["errors"]:
+        print(t("tasks.import.error_line", id=e['id'], file=e['file'], why=e['why']))
+    for c in rep["conflicts"]:
+        print(t("tasks.import.conflict_line", id=c['id'], files="; ".join(c["files"])))
+    if counts:
+        print(t("tasks.import.in_db", counts=", ".join(f"{k} {v}" for k, v in sorted(counts.items())),
+                total=sum(counts.values())))
+
+
+def do_backup_now(store):
+    """Копия сейчас, с проверкой живой базы и самой копии; все поколения и внешняя — сразу."""
+    from company import company_root
+    root = company_root()
+    rep = backups.run(store, root, force=True, log=lambda m: print(m, file=sys.stderr))
+    if not rep["ok"]:
+        sys.exit(t("tasks.backup.failed", error=rep['error'], last_good=rep.get('last_good') or t("tasks.word.none")))
+    print(t("tasks.backup.done", made=', '.join(rep['made']), folder=rep['folder']))
+    if rep["offsite"]:
+        print(t("tasks.backup.offsite_dir", dir=backups.offsite_dir(root)))
+    elif rep.get("offsite_error"):
+        print(t("tasks.backup.offsite_failed", error=rep['offsite_error']), file=sys.stderr)
+    elif not backups.offsite_dir(root):
+        print(t("tasks.backup.no_offsite"))
+
+
+def do_backup_status(a, store):
+    from company import company_root
+    root = company_root()
+    if store.kind != "sqlite":
+        st = {"store": store.kind, "note": t("tasks.backup.files_note")}
+    else:
+        st = {"store": "sqlite", **backups.status(root)}
+    if a.json:
+        return say(st)
+    if store.kind != "sqlite":
+        return print(st["note"])
+    print(t("tasks.backup.status_folder", folder=st['folder']))
+    for g in backups.GENERATIONS:
+        print(f"  {g:<7} {st[g] or t('tasks.word.not_yet')}")
+    print(t("tasks.backup.status_offsite", value=st['offsite'] or st.get('offsite_note') or t("tasks.word.not_yet"))
+          + (f"  ({st['offsite_folder']})" if st["offsite_folder"] else ""))
+    print(t("tasks.backup.status_last_good", value=st['last_good'] or t("tasks.word.none")))
+
+
+def do_config(a):
+    from company import company_root
+    root = company_root()
+    if not a.key:
+        import company
+        print(t("tasks.config.file", config=company.CONFIG))
+        print(f"  backups: {backups.backups_dir(root)}")
+        print(f"  offsite: {backups.offsite_dir(root) or t('tasks.config.not_set')}")
+        return
+    if a.unset:
+        backups.set_machine_setting(a.key, None, root)
+        return print(t("tasks.config.removed", key=a.key))
+    if not a.folder:
+        sys.exit(t("tasks.config.need_folder", key=a.key))
+    folder = backups._expand(a.folder)
+    backups.set_machine_setting(a.key, folder, root)
+    print(f"{a.key}: {folder}")
+
+
+def do_restore(a):
+    """Восстановление базы из копии в остановленном демоне."""
+    from company import company_root
+    root = company_root()
+    try:
+        aside = backups.restore(a.file, taskstore.db_path(root), root)
+    except RuntimeError as exc:
+        sys.exit(f"restore: {exc}")
+    print(t("tasks.restore.done", file=a.file) + (t("tasks.restore.aside", aside=aside) if aside else ""))
+
+
+def resolve(store, tid, new, note, by=None):
+    """Разбор заблокированной задачи директором; для задачи агента другой машины — подсказка, где её закрывать."""
+    if not by:
+        try:
+            from company import setting
+            by = setting("director", "director")
+        except Exception:
+            by = "director"
+    try:
+        store.resolve_blocked(tid, new, note, by)
+    except taskstore.NotOwner as exc:
+        task = store.get(tid) or {}
+        where = ""
+        try:
+            from company import company_root
+            e = json.loads((company_root() / "agents" / f"{task.get('to')}.json").read_text(encoding="utf-8-sig"))
+            where = t("tasks.err.agent_machine", machine=e.get('machine', 'mac'))
+        except Exception:
+            pass
+        sys.exit(t("tasks.err.not_owner", exc=exc, where=where))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=t("tasks.help.description"))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("create")
+    c.add_argument("--file", help=t("tasks.help.create_file"))
+    c.add_argument("--to")
+    c.add_argument("--from", dest="from_")
+    c.add_argument("--type")
+    c.add_argument("--instruction")
+    c.add_argument("--payload", help=t("tasks.help.payload"))
+    c.add_argument("--id")
+
+    s = sub.add_parser("show")
+    s.add_argument("id")
+
+    ls = sub.add_parser("list")
+    ls.add_argument("--to")
+    ls.add_argument("--status", action="append")
+    ls.add_argument("--from", dest="from_")
+    ls.add_argument("--since")
+    ls.add_argument("--open", action="store_true", help=t("tasks.help.list_open"))
+    ls.add_argument("--json", action="store_true")
+
+    cl = sub.add_parser("close")
+    cl.add_argument("id")
+    cl.add_argument("status", choices=["completed", "failed"])
+    cl.add_argument("--result", default="")
+    cl.add_argument("--note", default="", help=t("tasks.help.close_note"))
+    cl.add_argument("--by")
+
+    bl = sub.add_parser("block")
+    bl.add_argument("id")
+    bl.add_argument("--reason", required=True)
+    bl.add_argument("--access-repo")
+    bl.add_argument("--access-what")
+    bl.add_argument("--access-why")
+
+    cn = sub.add_parser("cancel")
+    cn.add_argument("id")
+    cn.add_argument("--note", default="")
+    cn.add_argument("--by", help=t("tasks.help.cancel_by"))
+
+    ro = sub.add_parser("reopen", help=t("tasks.help.reopen"))
+    ro.add_argument("id")
+    ro.add_argument("--note", default="")
+    ro.add_argument("--by")
+
+    sub.add_parser("where")
+
+    im = sub.add_parser("import")
+    im.add_argument("--dry-run", action="store_true", help=t("tasks.help.import_dry"))
+    im.add_argument("--json", action="store_true")
+
+    bk = sub.add_parser("backup")
+    bk.add_argument("folder", nargs="?", help=t("tasks.help.backup_folder"))
+    bk.add_argument("--keep", type=int, default=14, help=t("tasks.help.backup_keep"))
+    bk.add_argument("--status", action="store_true", help=t("tasks.help.backup_status"))
+    bk.add_argument("--json", action="store_true")
+
+    cf = sub.add_parser("config")
+    cf.add_argument("key", nargs="?", choices=["offsite", "backups"])
+    cf.add_argument("folder", nargs="?")
+    cf.add_argument("--unset", action="store_true", help=t("tasks.help.config_unset"))
+
+    rs = sub.add_parser("restore")
+    rs.add_argument("file", help=t("tasks.help.restore_file"))
+
+    m = sub.add_parser("mcp")
+    m.add_argument("--task", help=t("tasks.help.mcp_task"))
+
+    a = ap.parse_args()
+    try:
+        if a.cmd == "import":
+            return do_import(a)
+        if a.cmd == "config":
+            return do_config(a)
+        if a.cmd == "restore":
+            return do_restore(a)
+        store = taskstore.open_store()
+        if a.cmd == "where":
+            print(f"{store.kind}: {getattr(store, 'db_path', None) or store.inbox}")
+        elif a.cmd == "backup":
+            if a.status:
+                return do_backup_status(a, store)
+            if store.kind != "sqlite":
+                sys.exit(t("tasks.backup.files_store"))
+            if a.folder:
+                target, removed = store.backup(a.folder, a.keep)
+                print(t("tasks.backup.copy", target=target)
+                      + (t("tasks.backup.removed", removed=', '.join(removed)) if removed else ""))
+            else:
+                return do_backup_now(store)
+        elif a.cmd == "mcp":
+            import tasks_mcp
+            tasks_mcp.serve(store, a.task)
+        elif a.cmd == "create":
+            if a.file:
+                raw = sys.stdin.read() if a.file == "-" else Path(a.file).read_text(encoding="utf-8-sig")
+                task = json.loads(raw)
+            else:
+                if not (a.to and a.from_ and a.type and a.instruction):
+                    sys.exit(t("tasks.create.need_args"))
+                task = {"id": a.id or store.new_id(a.from_), "from": a.from_, "to": a.to, "type": a.type,
+                        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "status": "pending", "instruction": a.instruction,
+                        "payload": json.loads(a.payload) if a.payload else {}}
+            made = store.create(task)
+            print(t("tasks.create.done", id=made['id'], to=made['to']))
+        elif a.cmd == "show":
+            task = store.get(a.id)
+            if task is None:
+                sys.exit(t("tasks.show.missing", id=a.id))
+            say({"task": task, "events": store.events(a.id)})
+        elif a.cmd == "list":
+            status = a.status or (list(taskstore.OPEN) if a.open else None)
+            rows = store.find(to=a.to, status=status, from_=a.from_, since=a.since)
+            if a.json:
+                say(rows)
+            else:
+                for r in rows:
+                    print(f"{r.get('to', '?'):<18} {r['id']:<34} {r['status']:<11} {r.get('from', '?')}")
+                if not rows:
+                    print(t("tasks.list.empty"))
+        elif a.cmd == "close":
+            if store.state(a.id) == "blocked":
+                if a.status != "completed":
+                    sys.exit(t("tasks.close.blocked_only_completed"))
+                resolve(store, a.id, "completed", a.note or a.result, a.by)
+            else:
+                store.close(a.id, a.status, a.result)
+            print(f"{a.id}: {a.status}")
+        elif a.cmd == "block":
+            ar = None
+            if a.access_repo or a.access_what or a.access_why:
+                ar = {"repo": a.access_repo, "what": a.access_what, "why": a.access_why}
+            store.block(a.id, a.reason, ar)
+            print(f"{a.id}: blocked")
+        elif a.cmd == "cancel":
+            if store.state(a.id) == "blocked":
+                resolve(store, a.id, "cancelled", a.note, a.by)
+            else:
+                store.cancel(a.id, a.note)
+            print(f"{a.id}: cancelled")
+        elif a.cmd == "reopen":
+            if store.state(a.id) not in (None, "blocked"):
+                sys.exit(t("tasks.reopen.not_blocked", id=a.id))
+            resolve(store, a.id, "pending", a.note, a.by)
+            print(t("tasks.reopen.done", id=a.id))
+    except taskstore.TaskError as exc:
+        sys.exit(t("tasks.err.generic", exc=exc))
+
+
+if __name__ == "__main__":
+    main()

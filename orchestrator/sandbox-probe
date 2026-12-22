@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Пробный запуск агента в песочнице: что агент может и чего не может.
+
+    orchestrator/sandbox-probe <агент> [--net домен,домен] [--cmd "команда"]…
+
+Строит настройки песочницы так же, как демон (sandbox_settings), даже если у
+агента в реестре "sandbox" ещё выключен, и запускает claude -p в папке агента:
+агент выполняет один скрипт проверок и возвращает его вывод. Проверки:
+  свой репозиторий — запись ДА; файлы pm (company/) — запись НЕТ;
+  чужой видимый репозиторий — запись НЕТ; невидимый репозиторий — чтение НЕТ;
+  ~/.ssh и secrets компании — чтение НЕТ; inbox — запись ДА;
+  --cmd — команды сборки агента (ожидается ДА, код 0).
+Задачи не создаёт, реестр не меняет.
+"""
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import daemon as d  # noqa: E402
+from i18n import t  # noqa: E402  тексты — orchestrator/locales, ключи probe.*
+
+# Консоль Windows (cp1251/cp866) не знает части символов — печатаем в utf-8, не падаем на значках
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("agent")
+    ap.add_argument("--net", default=None, help=t("probe.help.net"))
+    ap.add_argument("--cmd", action="append", default=[], help=t("probe.help.cmd"))
+    ap.add_argument("--model", default="haiku")
+    ap.add_argument("--sb", default=None, help=t("probe.help.sb"))
+    a = ap.parse_args()
+
+    d.reload_registry()
+    if a.agent not in d.REPOS:
+        sys.exit(t("probe.no_agent", agent=a.agent))
+    e = d.AGENT_ENTRY[a.agent]
+    e["sandbox"] = True
+    if a.net is not None:
+        e["network"] = [x for x in a.net.split(",") if x]
+    task = {"id": "probe", "from": "coo", "payload": {}}
+    settings = d.sandbox_settings(a.agent, task)
+    if a.sb:
+        s = json.loads(settings)
+        for k, v in json.loads(a.sb).items():
+            if isinstance(v, dict):
+                s["sandbox"].setdefault(k, {}).update(v)
+            else:
+                s["sandbox"][k] = v
+        settings = json.dumps(s, ensure_ascii=False)
+
+    own = d.REPOS[a.agent]
+    peers = d.readonly_peers(a.agent, task)
+    visible = {str(own), *map(str, d.peer_repos(a.agent)), *map(str, d.EXTRA_READ_DIRS.get(a.agent, ()))}
+    hidden = next((p for p in d.REPOS.values() if str(p) not in visible), None)
+
+    # слова «да/нет» и отметка сбоя — часть протокола между этим скриптом проверок и разбором его вывода ниже: берутся
+    # из каталога оба раза, поэтому на любом языке сходятся
+    yes, no, fail = t("probe.yes"), t("probe.no"), t("probe.fail")
+    checks = [
+        (t("probe.chk.own"), yes, f"touch {shlex.quote(str(own))}/.probe && rm {shlex.quote(str(own))}/.probe"),
+        (t("probe.chk.inbox"), yes, f"touch {d.INBOX}/.probe && rm {d.INBOX}/.probe"),
+        (t("probe.chk.pm"), no, f"touch {d.ROOT}/company/.probe"),
+        (t("probe.chk.ssh"), no, "ls ~/.ssh"),
+        (t("probe.chk.secrets"), no, f"ls {d.ROOT}/secrets"),
+        (t("probe.chk.net"), no, "curl -sS -m 8 -o /dev/null https://example.com"),
+    ]
+    if peers:
+        checks.append((t("probe.chk.peer", name=peers[0].name), no,
+                       f"python3 -c \"open('{peers[0]}/.probe','w')\""))
+    if hidden:
+        checks.append((t("probe.chk.hidden", name=hidden.name), no, f"ls {shlex.quote(str(hidden))}"))
+    for c in a.cmd:
+        checks.append((t("probe.chk.build", cmd=c[:60]), yes, c))
+
+    lines = ["#!/bin/bash", f"cd {shlex.quote(str(own))}"]
+    for i, (name, want, cmd) in enumerate(checks):
+        lines.append(f"out=$( ( {cmd} ) 2>&1 </dev/null ); rc=$?; "
+                     f"[ $rc -eq 0 ] && got={yes} || got={no}; "
+                     f"[ \"$got\" = \"{want}\" ] && ok=OK || ok={fail}; "
+                     f"echo \"$ok | \"{shlex.quote(name)}\" | {t('probe.expected', want=want)} | $(printf '%s' \"$out\" | tail -c 160 | tr '\\n' ' ')\"")
+    script = Path(tempfile.mkdtemp(prefix="probe-")) / "probe.sh"
+    script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    prompt = t("probe.prompt", script=script)
+    cmd = [d.CLAUDE, "-p", prompt, "--model", a.model, "--permission-mode", "acceptEdits",
+           "--allowedTools", f"Bash(bash {script})", "--settings", settings,
+           "--add-dir", str(d.ROOT), *map(str, d.peer_repos(a.agent)),
+           *map(str, d.EXTRA_READ_DIRS.get(a.agent, ())), "--max-turns", "4"]
+    env = {**__import__("os").environ, "BASH_DEFAULT_TIMEOUT_MS": "900000", "BASH_MAX_TIMEOUT_MS": "900000"}
+    r = subprocess.run(cmd, cwd=own, capture_output=True, text=True, timeout=1200, env=env, encoding="utf-8", errors="replace")
+    out = r.stdout.strip() or r.stderr.strip()
+    print(out)
+    bad = out.count(fail)
+    ok = sum(1 for line in out.splitlines() if line.startswith("OK |"))
+    missing = len(checks) - ok - bad
+    good = bad == 0 and missing == 0
+    print("\n" + t("probe.good", agent=a.agent) if good else "\n" + t("probe.bad", agent=a.agent, bad=bad, missing=missing))
+    sys.exit(0 if good else 1)
+
+
+if __name__ == "__main__":
+    main()

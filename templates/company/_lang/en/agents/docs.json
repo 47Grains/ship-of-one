@@ -1,0 +1,12 @@
+{
+  "name": "docs",
+  "order": 2,
+  "role": "Documentation writer",
+  "project": "practice-docs",
+  "provider": "anthropic",
+  "status": "active",
+  "repo": "{{PROJECTS}}/practice-docs",
+  "sees": ["dev"],
+  "build_tools": "",
+  "notes": "writes documentation; only reads the app code (the dev repository is visible read-only); does not push"
+}

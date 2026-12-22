@@ -1,0 +1,7 @@
+{
+  "name": "{{NAME}}",
+  "director": "director",
+  "director_machine": "{{MACHINE}}",
+  "language": "{{LANG}}",
+  "store": "sqlite"
+}

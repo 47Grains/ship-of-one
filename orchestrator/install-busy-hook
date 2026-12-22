@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Ставит хук «окно работает» (window-busy-hook) в пользовательские настройки Claude Code этой машины.
+
+Пульт показывает «💬 В окнах, без демона» по отметкам этого хука. Установщик:
+  - дописывает хук на события UserPromptSubmit, Stop, SessionEnd в ~/.claude/settings.json;
+  - чужие хуки, права и прочие настройки не трогает;
+  - перед записью сохраняет копию settings.json.bak-<время>;
+  - повторный запуск ничего не меняет (хук уже стоит).
+  install-busy-hook            поставить
+  install-busy-hook --check    только показать, стоит ли
+  install-busy-hook --remove   убрать (копия — так же)
+"""
+import json
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from i18n import t  # noqa: E402  тексты — orchestrator/locales, ключи hook.*
+
+# Консоль Windows (cp1251/cp866) не знает части символов — печатаем в utf-8, не падаем на значках
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
+HOOK = Path(__file__).resolve().parent / "window-busy-hook"
+SETTINGS = Path.home() / ".claude" / "settings.json"
+EVENTS = ("UserPromptSubmit", "Stop", "SessionEnd")
+MARK = "window-busy-hook"
+
+
+def command():
+    py = Path(sys.executable).as_posix()
+    return f'"{py}" "{HOOK.as_posix()}"'
+
+
+def has_hook(groups):
+    return any(MARK in str(h.get("command", "")) for g in groups or [] for h in g.get("hooks", []))
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        data = json.loads(SETTINGS.read_text(encoding="utf-8-sig")) if SETTINGS.exists() else {}
+    except ValueError as exc:
+        sys.exit(t("hook.bad_json", path=SETTINGS, exc=exc))
+    hooks = data.setdefault("hooks", {})
+    state = {ev: has_hook(hooks.get(ev)) for ev in EVENTS}
+    if mode == "--check":
+        for ev in EVENTS:
+            print(f"{ev}: {t('hook.state_on') if state[ev] else t('hook.state_off')}")
+        return
+    if mode == "--remove":
+        changed = False
+        for ev in EVENTS:
+            groups = hooks.get(ev) or []
+            for g in groups:
+                before = len(g.get("hooks", []))
+                g["hooks"] = [h for h in g.get("hooks", []) if MARK not in str(h.get("command", ""))]
+                changed |= len(g["hooks"]) != before
+            hooks[ev] = [g for g in groups if g.get("hooks")]
+            if not hooks[ev]:
+                del hooks[ev]
+    else:
+        if not HOOK.exists():
+            sys.exit(t("hook.no_file", path=HOOK))
+        changed = False
+        for ev in EVENTS:
+            if not state[ev]:
+                hooks.setdefault(ev, []).append({"hooks": [{"type": "command", "command": command(), "timeout": 5}]})
+                changed = True
+    if not changed:
+        print(t("hook.nothing_remove") if mode == "--remove" else t("hook.nothing_install"))
+        return
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    if SETTINGS.exists():
+        bak = SETTINGS.with_name(f"settings.json.bak-{datetime.now():%Y%m%d-%H%M%S}")
+        shutil.copy2(SETTINGS, bak)
+        print(t("hook.backup", path=bak))
+    tmp = SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(SETTINGS)
+    print(t("hook.removed" if mode == "--remove" else "hook.installed", events=", ".join(EVENTS), cmd=command()))
+
+
+if __name__ == "__main__":
+    main()

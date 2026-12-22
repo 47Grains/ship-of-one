@@ -1,0 +1,12 @@
+{
+  "name": "docs",
+  "order": 2,
+  "role": "Автор документации",
+  "project": "practice-docs",
+  "provider": "anthropic",
+  "status": "active",
+  "repo": "{{PROJECTS}}/practice-docs",
+  "sees": ["dev"],
+  "build_tools": "",
+  "notes": "пишет документацию; код приложения только читает (репозиторий dev виден на чтение); не пушит"
+}

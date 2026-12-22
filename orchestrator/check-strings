@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Проверка переноса текстов в каталоги переводов: в коде фреймворка не осталось кириллицы в строках.
+
+    orchestrator/check-strings          проверить все файлы фреймворка (orchestrator/)
+    orchestrator/check-strings --list   напечатать файлы, где кириллица в строках ещё есть
+
+Проверяются .py, .ps1, .sh и файлы без расширения со строкой запуска (#!). Кириллица в комментариях не считается;
+тексты программы хранятся в orchestrator/locales/*.json. Не проверяются тесты и шаблоны (templates/).
+Docstring модуля считается текстом для человека, только если файл печатает его (использует __doc__, например в --help).
+
+Файлы, которые ещё не перенесены, перечислены в orchestrator/check-strings.todo. Проверка падает (код 1), если
+  (а) в файле не из списка есть кириллица в строке; (б) файл из списка уже чист — его надо вычеркнуть.
+"""
+import ast
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from i18n import t  # noqa: E402
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
+TODO = HERE / "check-strings.todo"
+CYR = re.compile(r"[\u0400-\u04FF]")       # кириллица (с украинскими буквами)
+SKIP_DIRS = {"__pycache__", "locales"}
+CODE_SUFFIXES = {".py", ".ps1", ".sh"}
+
+
+def code_files():
+    """Файлы кода фреймворка: путь относительно orchestrator/ (через /) → путь."""
+    found = {}
+    for p in sorted(HERE.rglob("*")):
+        rel = p.relative_to(HERE)
+        if not p.is_file() or any(part in SKIP_DIRS for part in rel.parts):
+            continue
+        if p.suffix in CODE_SUFFIXES:
+            found[rel.as_posix()] = p
+        elif not p.suffix:
+            try:
+                with p.open("rb") as fh:
+                    head = fh.read(2)
+            except OSError:
+                continue
+            if head == b"#!":
+                found[rel.as_posix()] = p
+    return found
+
+
+def is_python(path, text):
+    return path.suffix == ".py" or (not path.suffix and "python" in text.split("\n", 1)[0])
+
+
+def python_hits(text):
+    """Строки (номер, текст) со строковыми литералами, где есть кириллица; docstring — не литерал."""
+    tree = ast.parse(text)
+    skip = set()
+    prints_doc = any(isinstance(n, ast.Name) and n.id == "__doc__" for n in ast.walk(tree))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                if isinstance(node, ast.Module) and prints_doc:
+                    continue
+                skip.add(id(body[0].value))
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip \
+                and CYR.search(node.value):
+            first = next(ln for ln in node.value.splitlines() if CYR.search(ln))
+            hits.append((node.lineno, first.strip()))
+    return sorted(set(hits))
+
+
+def strip_comment(line):
+    """Строка без комментария после # (вне кавычек); # в начале слова — комментарий."""
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+    return line
+
+
+def script_hits(text):
+    """Для .ps1 и .sh: строки с кириллицей вне комментариев (блоки <# … #> тоже комментарии)."""
+    text = re.sub(r"<#.*?#>", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    return [(n, strip_comment(ln).strip()) for n, ln in enumerate(text.split("\n"), 1)
+            if CYR.search(strip_comment(ln))]
+
+
+def hits_of(path):
+    text = path.read_text(encoding="utf-8-sig")
+    return python_hits(text) if is_python(path, text) else script_hits(text)
+
+
+def todo_list():
+    out = []
+    if TODO.exists():
+        for ln in TODO.read_text(encoding="utf-8").splitlines():
+            ln = ln.split("#", 1)[0].strip()
+            if ln:
+                out.append(ln)
+    return out
+
+
+def main():
+    files = code_files()
+    dirty = {}
+    for rel, path in files.items():
+        try:
+            found = hits_of(path)
+        except (SyntaxError, OSError, ValueError) as exc:
+            print(t("strings.unreadable", file=rel, err=exc))
+            sys.exit(1)
+        if found:
+            dirty[rel] = found
+    if "--list" in sys.argv[1:]:
+        print("\n".join(dirty))
+        return
+    todo = todo_list()
+    problems = []
+    for rel in todo:
+        if rel not in files:
+            problems.append(t("strings.no_file", file=rel))
+        elif rel not in dirty:
+            problems.append(t("strings.clean", file=rel))
+    for rel, found in dirty.items():
+        if rel not in todo:
+            for n, text in found[:5]:
+                problems.append(t("strings.hit", file=rel, line=n, text=text[:100]))
+    if problems:
+        print("\n".join(problems))
+        sys.exit(1)
+    print(t("strings.ok", todo=len(todo), clean=len(files) - len(todo)))
+
+
+if __name__ == "__main__":
+    main()

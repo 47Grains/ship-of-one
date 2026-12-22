@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Сообщения «Пульта» между машинами.
+
+  orchestrator/msg send [--to all|mac|windows] [--from pm] ТЕКСТ…   (или --file путь)
+  orchestrator/msg list [N]          последние сообщения этой машины, ● — непрочитанное
+  orchestrator/msg show ID           текст сообщения (отмечает прочитанным)
+  orchestrator/msg seen [ID|all]     отметить прочитанным
+  orchestrator/msg limit             предел длины сообщения, знаков (длиннее — отказ, не обрезка)
+  orchestrator/msg export [ID]       в файл для редактора (одно или последние 50), печатает путь
+
+Доставка через шину company-bus: 1–2 минуты. Секреты сообщениями не отправлять.
+"""
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "tray"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import messages as M  # noqa: E402
+from i18n import t  # noqa: E402
+
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(prog="msg")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("send")
+    s.add_argument("--to", default="all", choices=list(M.TARGETS))
+    s.add_argument("--from", dest="sender", default="coo")
+    s.add_argument("--file")
+    s.add_argument("text", nargs="*")
+    ls = sub.add_parser("list")
+    ls.add_argument("n", nargs="?", type=int, default=15)
+    sh = sub.add_parser("show")
+    sh.add_argument("id")
+    ex = sub.add_parser("export")
+    ex.add_argument("id", nargs="?")
+    sub.add_parser("limit")
+    se = sub.add_parser("seen")
+    se.add_argument("id", nargs="?", default="all")
+    a = ap.parse_args()
+
+    if a.cmd == "send":
+        text = Path(a.file).read_text(encoding="utf-8-sig") if a.file else " ".join(a.text)
+        try:
+            m = M.send(text, to=a.to, sender=a.sender)
+        except ValueError as exc:
+            print(t("msg.send.failed", exc=exc))
+            return 1
+        print(t("msg.send.ok", target=M.TARGETS[m['to']], id=m['id']))
+    elif a.cmd == "list":
+        ov = M.overview(a.n)
+        print(t("msg.list.unread", n=ov['unread']))
+        for m in ov["items"]:
+            print(("● " if m["unread"] else "  ") + M.label(m) + f"   [{m['id']}]")
+    elif a.cmd == "show":
+        m = M.find(a.id)
+        if not m:
+            print(t("msg.show.missing"))
+            return 1
+        M.mark_seen([m["id"]])
+        print(m["text"])
+    elif a.cmd == "export":
+        print(M.export(a.id))
+    elif a.cmd == "limit":
+        print(M.MAX_TEXT)
+    elif a.cmd == "seen":
+        M.mark_seen(None if a.id == "all" else [a.id])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

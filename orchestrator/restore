@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Восстановление компании на новом компьютере: опись на рабочей машине (snapshot), восстановление на новой (apply),
+проверка, чего не хватает (check). Справка — `orchestrator/restore` без аргументов (текст в locales, ключ restore.usage)."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from company import company_root, setting, FRAMEWORK  # noqa: E402  экземпляр компании и её настройки
+import daemonctl  # noqa: E402  текст «дальше» своей платформы
+from i18n import t  # noqa: E402  тексты — orchestrator/locales, ключи restore.*
+
+# Консоль Windows (cp1251/cp866) не знает части символов — печатаем в utf-8, не падаем на значках
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+ROOT = company_root()
+OUT = ROOT / "company" / "restore"
+MANIFEST = OUT / "manifest.json"
+MEMORY = OUT / "memory"
+HOME = Path.home()
+CURSOR = Path(os.path.expanduser(os.environ.get("ORCH_PROJECTS", str(ROOT.parent))))   # папка проектов машины
+CLAUDE_PROJECTS = HOME / ".claude" / "projects"
+MACHINE = os.environ.get("ORCH_MACHINE", "windows" if os.name == "nt" else "mac")
+HOOK_INSTALL = FRAMEWORK / "orchestrator" / "hooks" / "install.sh"
+# Служебные репозитории и то, что владелец вводит руками, — настройка компании (restore в sho1/company.json)
+SERVICE_REPOS = setting("restore.service_repos", [])
+OWNER_INPUTS = setting("restore.owner_inputs", [])
+
+
+def sh(*args, cwd=None):
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+
+def short(p):
+    s = str(p)
+    return "~" + s[len(str(HOME)):] if s.startswith(str(HOME)) else s
+
+
+def expand(p):
+    return Path(os.path.expanduser(p))
+
+
+def registry():
+    out = []
+    for f in sorted((ROOT / "agents").glob("*.json")):
+        e = json.loads(f.read_text(encoding="utf-8"))
+        if e.get("status", "active") in ("active", "paused"):
+            out.append(e)
+    return out
+
+
+def memory_slug(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def snapshot():
+    repos = {}
+    for e in registry():
+        machine = e.get("machine", "mac")
+        key = e["repo"]
+        item = repos.setdefault(key, {"path": key, "machine": machine, "agents": []})
+        item["agents"].append(e["name"])
+    for p in SERVICE_REPOS:
+        repos.setdefault(p, {"path": p, "machine": "mac", "agents": []})
+    missing_remote = []
+    for item in repos.values():
+        if item["machine"] != MACHINE:
+            continue
+        d = expand(item["path"])
+        url = sh("git", "-C", str(d), "remote", "get-url", "origin").stdout.strip()
+        item["remote"] = url or None
+        item["branch"] = sh("git", "-C", str(d), "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or None
+        item["env_files"] = sorted(x.name for x in d.glob(".env*") if not x.name.endswith(".example")) if d.is_dir() else []
+        item["setup"] = [s for s, f in (("python3 -m venv .venv && .venv/bin/pip install -r requirements.txt", "requirements.txt"),
+                                         ("npm ci", "package-lock.json")) if (d / f).exists()]
+        if not url:
+            missing_remote.append(item["path"])
+    mk = [m.group(1) for m in re.finditer(r"Source: GitHub \(([^)]+)\)", sh("claude", "plugin", "marketplace", "list").stdout)]
+    plugins, cur = [], None
+    for line in sh("claude", "plugin", "list").stdout.splitlines():
+        m = re.match(r"\s*❯ (\S+)", line)
+        if m:
+            cur = m.group(1)
+        elif cur and "Scope: user" in line and not cur.endswith(("@builtin", "@synced")):
+            plugins.append(cur)
+    manifest = {"machine": MACHINE, "repos": sorted(repos.values(), key=lambda x: x["path"]),
+                "marketplaces": mk, "user_plugins": sorted(set(plugins)), "owner_inputs": OWNER_INPUTS}
+    OUT.mkdir(parents=True, exist_ok=True)
+    MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # Память: только проекты из папки проектов (остальные папки — не компания).
+    prefix = memory_slug(CURSOR)
+    n = 0
+    if MEMORY.exists():
+        shutil.rmtree(MEMORY)
+    for d in sorted(CLAUDE_PROJECTS.glob(f"{prefix}*/memory")):
+        if not any(d.iterdir()):
+            continue
+        shutil.copytree(d, MEMORY / d.parent.name[len(prefix):].lstrip("-") / "memory")
+        n += 1
+    print(t("restore.snapshot", repos=len(manifest["repos"]), marketplaces=len(mk),
+            plugins=len(manifest["user_plugins"]), n=n, path=short(OUT)))
+    if missing_remote:
+        print(t("restore.no_remote", list=", ".join(missing_remote)))
+    return 1 if missing_remote else 0
+
+
+def load():
+    if not MANIFEST.exists():
+        sys.exit(t("restore.no_manifest"))
+    return json.loads(MANIFEST.read_text(encoding="utf-8"))
+
+
+def check():
+    m, bad = load(), 0
+    for item in m["repos"]:
+        if item["machine"] != MACHINE:
+            continue
+        d = expand(item["path"])
+        if not (d / ".git").exists():
+            print(t("restore.no_repo" if item.get("remote") else "restore.no_repo_no_remote", path=item["path"]))
+            bad += 1
+        for env in item.get("env_files", []):
+            if not (d / env).exists():
+                print(t("restore.no_keys", path=item["path"], env=env))
+                bad += 1
+    print(t("restore.all_in_place") if not bad else t("restore.missing", n=bad))
+    return 1 if bad else 0
+
+
+def apply():
+    m = load()
+    for item in m["repos"]:
+        if item["machine"] != MACHINE:
+            continue
+        d = expand(item["path"])
+        if d.exists():
+            continue
+        if not item.get("remote"):
+            print(t("restore.skip", path=item["path"]))
+            continue
+        d.parent.mkdir(parents=True, exist_ok=True)
+        args = ["git", "clone", "-q", item["remote"], str(d)]
+        if item.get("branch") and item["branch"] != "HEAD":
+            args[3:3] = ["-b", item["branch"]]
+        r = sh(*args)
+        print(t("restore.clone", path=item["path"], result=t("restore.ok") if r.returncode == 0 else r.stderr.strip()[-200:]))
+        if r.returncode == 0 and HOOK_INSTALL.exists() and os.name != "nt":
+            sh(str(HOOK_INSTALL), str(d))
+        for s in item.get("setup", []):
+            print("   " + t("restore.env", path=item["path"], cmd=s))
+    for mk in m["marketplaces"]:
+        sh("claude", "plugin", "marketplace", "add", mk)
+    for p in m["user_plugins"]:
+        r = sh("claude", "plugin", "install", p, "--scope", "user")
+        print(t("restore.plugin", name=p, result=t("restore.ok") if r.returncode == 0 else r.stderr.strip()[-120:]))
+    prefix = memory_slug(CURSOR)
+    if MEMORY.exists():
+        for d in MEMORY.iterdir():
+            target = CLAUDE_PROJECTS / f"{prefix}-{d.name}" / "memory"
+            if target.exists():
+                continue
+            shutil.copytree(d / "memory", target)
+            print(t("restore.memory", name=d.name))
+    print("\n" + t("restore.owner_todo"))
+    for x in m["owner_inputs"]:
+        print(f"  - {x}")
+    for item in m["repos"]:
+        for env in item.get("env_files", []):
+            print("  - " + t("restore.move_env", path=item["path"], env=env))
+    print("\n" + daemonctl.tt("restore.next", "restore.next_win"))
+    return 0
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    fn = {"snapshot": snapshot, "apply": apply, "check": check}.get(cmd)
+    if not fn:
+        sys.exit(t("restore.usage"))
+    sys.exit(fn())

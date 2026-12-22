@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Автозапуск демона при входе в систему — одна машина, без шины.
+
+    orchestrator/autostart              поставить (повтор безопасен: служба переписывается тем же содержимым)
+    orchestrator/autostart --check      только показать, стоит ли и такая ли, как ставит эта команда
+    orchestrator/autostart --remove     снять (запущенный сейчас демон не останавливается: `orchestrator/ctl stop`)
+    orchestrator/autostart --dry-run    показать, что было бы сделано, ничего не записав и не запустив
+
+Что ставится (самодиагностика `doctor` ищет именно это, раздел «Демон», проверка daemon.autostart):
+  Mac      служба launchd пользователя: ~/Library/LaunchAgents/com.shipofone.daemon.plist — запуск при входе,
+           перезапуск при падении (KeepAlive: SuccessfulExit=false, не чаще раза в 30 с), журнал launchd — в
+           <компания>/orchestrator/launchd.log, PATH — как в окне, из которого запущена команда (там должен быть claude).
+  Windows  две задачи Планировщика заданий: «Company daemon» (при входе, pythonw — без окна) и «Company daemon
+           watchdog» (раз в 5 минут: демон упал — поднять; код — orchestrator/windows/watchdog.py).
+Шина, ORCH_BUS, вторая машина здесь не настраиваются. Права администратора не нужны.
+
+Для тестов: --platform mac|windows подменяет систему; ORCH_SERVICE_CALLS=off — файлы служб пишутся, но
+launchctl и schtasks не вызываются. Код выхода: 0 — сделано/стоит, 1 — не стоит (--check) или не получилось.
+"""
+import argparse
+import os
+import plistlib
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import company  # noqa: E402  (подмена кодировки консоли — при импорте)
+from i18n import t  # noqa: E402  тексты — orchestrator/locales, ключи autostart.*
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
+LABEL = "com.shipofone.daemon"
+WIN_DAEMON = "Company daemon"
+WIN_WATCHDOG = "Company daemon watchdog"
+DAEMON = HERE / "daemon.py"
+WATCHDOG = HERE / "windows" / "watchdog.py"
+NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def calls_enabled():
+    return os.environ.get("ORCH_SERVICE_CALLS", "on").lower() != "off"
+
+
+# ---------------------------------------------------------------- Mac
+
+def mac_plist_path():
+    return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+def mac_plist(root, python=None, path_env=None):
+    """Содержимое службы launchd (словарь для plistlib)."""
+    return {
+        "Label": LABEL,
+        "ProgramArguments": [str(python or sys.executable), str(DAEMON)],
+        "WorkingDirectory": str(root),
+        "EnvironmentVariables": {"PATH": path_env if path_env is not None else os.environ.get("PATH", "")},
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 30,
+        "StandardOutPath": str(Path(root) / "orchestrator" / "launchd.log"),
+        "StandardErrorPath": str(Path(root) / "orchestrator" / "launchd.log"),
+    }
+
+
+def launchctl(*args):
+    p = subprocess.run(["launchctl", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+def mac_loaded():
+    code, _ = launchctl("print", f"gui/{os.getuid()}/{LABEL}")
+    return code == 0
+
+
+def mac_state(root):
+    """('none' | 'other' | 'ok', путь) — файл службы на месте и совпадает с тем, что ставит команда."""
+    p = mac_plist_path()
+    if not p.is_file():
+        return "none", p
+    try:
+        have = plistlib.loads(p.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return "other", p
+    want = mac_plist(root, path_env=have.get("EnvironmentVariables", {}).get("PATH", ""))
+    return ("ok" if have == want else "other"), p
+
+
+def mac_install(root, dry):
+    p = mac_plist_path()
+    data = mac_plist(root)
+    print(t("autostart.mac.service", path=p))
+    print("  " + t("autostart.mac.run", python=data["ProgramArguments"][0], daemon=data["ProgramArguments"][1]))
+    print("  " + t("autostart.mac.log", path=data["StandardOutPath"]))
+    if dry:
+        print("[--dry-run] " + t("autostart.dry_nothing"))
+        return 0
+    (Path(root) / "orchestrator").mkdir(parents=True, exist_ok=True)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_bytes(plistlib.dumps(data))
+    tmp.replace(p)
+    print(t("autostart.mac.written"))
+    if not calls_enabled():
+        print("[ORCH_SERVICE_CALLS=off] " + t("autostart.mac.no_launchctl"))
+        return 0
+    target = f"gui/{os.getuid()}"
+    if mac_loaded():
+        launchctl("bootout", f"{target}/{LABEL}")      # перечитать файл: снять старое состояние и поставить заново
+    code, out = launchctl("bootstrap", target, str(p))
+    if code != 0:
+        print(t("autostart.mac.bootstrap_failed", out=out))
+        print(t("autostart.mac.file_in_place"))
+        return 1
+    print(t("autostart.mac.loaded"))
+    return 0
+
+
+def mac_remove(root, dry):
+    p = mac_plist_path()
+    if dry:
+        print("[--dry-run] " + t("autostart.mac.would_remove", path=p))
+        return 0
+    if calls_enabled() and mac_loaded():
+        launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
+        print(t("autostart.mac.unloaded"))
+    if p.exists():
+        p.unlink()
+        print(t("autostart.mac.removed", path=p))
+    else:
+        print(t("autostart.mac.nothing"))
+    return 0
+
+
+def mac_check(root):
+    state, p = mac_state(root)
+    if state == "none":
+        print(t("autostart.check.none", path=p))
+        return 1
+    if state == "other":
+        print(t("autostart.check.other", path=p))
+        return 1
+    loaded = ""
+    if calls_enabled():
+        loaded = t("autostart.check.loaded") if mac_loaded() else t("autostart.check.not_loaded")
+    print(t("autostart.check.ok", path=p, loaded=loaded))
+    return 0
+
+
+# ---------------------------------------------------------------- Windows
+
+def win_pythonw(python=None):
+    py = Path(python or sys.executable)
+    pyw = py.with_name("pythonw.exe")
+    return str(pyw if pyw.exists() else py)
+
+
+def win_commands(root, python=None, pythonw=None):
+    """Команды schtasks, которые ставят обе задачи: [(описание, [аргументы])]."""
+    pyw = pythonw or win_pythonw(python)
+    return [
+        (WIN_DAEMON, ["schtasks", "/Create", "/F", "/TN", WIN_DAEMON, "/SC", "ONLOGON", "/RL", "LIMITED",
+                      "/TR", f'"{pyw}" "{DAEMON}"']),
+        (WIN_WATCHDOG, ["schtasks", "/Create", "/F", "/TN", WIN_WATCHDOG, "/SC", "MINUTE", "/MO", "5", "/RL", "LIMITED",
+                        "/TR", f'"{pyw}" "{WATCHDOG}"']),
+    ]
+
+
+def schtasks(*args):
+    p = subprocess.run(["schtasks", *args], capture_output=True, creationflags=NOWIN)
+    return p.returncode, (p.stdout + p.stderr).decode("cp866", "replace").strip()
+
+
+def win_install(root, dry):
+    cmds = win_commands(root)
+    for name, args in cmds:
+        print(t("autostart.win.task", name=name, args=" ".join(f'"{a}"' if " " in a else a for a in args[1:])))
+    if dry:
+        print("[--dry-run] " + t("autostart.dry_nothing"))
+        return 0
+    if not calls_enabled():
+        print("[ORCH_SERVICE_CALLS=off] " + t("autostart.win.no_schtasks"))
+        return 0
+    (Path(root) / "orchestrator").mkdir(parents=True, exist_ok=True)
+    for name, args in cmds:
+        code, out = schtasks(*args[1:])
+        if code != 0:
+            print(t("autostart.win.not_created", name=name, out=out))
+            return 1
+    code, out = schtasks("/Run", "/TN", WIN_DAEMON)
+    print(t("autostart.win.created_started") if code == 0 else t("autostart.win.created_not_started", out=out))
+    return 0
+
+
+def win_remove(root, dry):
+    for name in (WIN_WATCHDOG, WIN_DAEMON):
+        if dry:
+            print("[--dry-run] " + t("autostart.win.would_remove", name=name))
+            continue
+        if not calls_enabled():
+            print("[ORCH_SERVICE_CALLS=off] " + t("autostart.win.delete_skipped", name=name))
+            continue
+        code, out = schtasks("/Delete", "/TN", name, "/F")
+        print(t("autostart.win.removed" if code == 0 else "autostart.win.was_not", name=name))
+    return 0
+
+
+def win_check(root):
+    if not calls_enabled():
+        print("[ORCH_SERVICE_CALLS=off] " + t("autostart.win.no_schtasks"))
+        return 1
+    missing = [n for n in (WIN_DAEMON, WIN_WATCHDOG) if schtasks("/Query", "/TN", n)[0] != 0]
+    if missing:
+        print(t("autostart.win.check_none", names=", ".join(f"«{m}»" for m in missing)))
+        return 1
+    print(t("autostart.win.check_ok", daemon=WIN_DAEMON, watchdog=WIN_WATCHDOG))
+    return 0
+
+
+# ---------------------------------------------------------------- Команда
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=t("autostart.help.description"))
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--check", action="store_true", help=t("svc.help.check"))
+    g.add_argument("--remove", action="store_true", help=t("autostart.help.remove"))
+    ap.add_argument("--dry-run", action="store_true", help=t("svc.help.dry_run"))
+    ap.add_argument("--platform", choices=("mac", "windows"), help=t("svc.help.platform"))
+    a = ap.parse_args(argv)
+    plat = a.platform or ("windows" if os.name == "nt" else "mac" if sys.platform == "darwin" else None)
+    if plat is None:
+        sys.exit(t("autostart.unsupported", platform=sys.platform))
+    root = company.company_root()
+    if a.check:
+        return mac_check(root) if plat == "mac" else win_check(root)
+    if a.remove:
+        return mac_remove(root, a.dry_run) if plat == "mac" else win_remove(root, a.dry_run)
+    return mac_install(root, a.dry_run) if plat == "mac" else win_install(root, a.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

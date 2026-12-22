@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Задача агенту-безопаснику перед пушем, который публикует: пакет изменений в shared/handoff/review/<id>/ и задача
+в inbox/security. Справка — `orchestrator/security-review` без аргументов (текст в locales, ключ secrev.usage)."""
+import json
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from company import company_root  # noqa: E402  экземпляр компании
+import taskstore  # noqa: E402  задачи — только через него
+import i18n  # noqa: E402
+from i18n import t  # noqa: E402  тексты — orchestrator/locales, ключи secrev.*
+
+# Консоль Windows (cp1251/cp866) не знает части символов — печатаем в utf-8, не падаем на значках
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+ROOT = company_root()
+REVIEW_DIR = ROOT / "shared" / "handoff" / "review"
+
+
+def git(repo, *args, check=True):
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if check and r.returncode != 0:
+        sys.exit(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def git_out(repo, *args):
+    """Вывод git или "" при ошибке. Нельзя полагаться на вывод с check=False: `rev-parse X^` и `rev-parse @{u}`
+    при неудаче печатают аргумент как есть — получилась бы непустая строка."""
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"   # пустое дерево: основа для диффа корневого коммита
+
+
+def _agent_lang(name):
+    """Язык задания — язык агента-получателя (поле language в agents/<имя>.json), иначе язык компании."""
+    try:
+        entry = json.loads((ROOT / "agents" / f"{name}.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        entry = None
+    return i18n.agent_language(entry)
+
+
+def why_public(repo):
+    reasons = []
+    wf = repo / ".github" / "workflows"
+    if wf.is_dir():
+        for f in wf.iterdir():
+            text = f.read_text(errors="ignore", encoding="utf-8")
+            if re.search(r"ssh-action|rsync|deploy|pages", text, re.I) and "push" in text:
+                reasons.append("deploy")
+                break
+    if (repo / "deploy" / "deploy.sh").exists():
+        reasons.append("deploy-script")
+    url = git(repo, "remote", "get-url", "origin", check=False).strip()
+    m = re.search(r"github\.com[:/]([^/]+/[^/.]+)", url)
+    if m:
+        r = subprocess.run(["gh", "repo", "view", m.group(1), "--json", "visibility",
+                            "--jq", ".visibility"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.stdout.strip() == "PUBLIC":
+            reasons.append("public-repo")
+    return reasons
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--force"]
+    force = "--force" in sys.argv
+    if not args:
+        sys.exit(t("secrev.usage"))
+    repo = Path(args[0]).expanduser().resolve()
+    if not (repo / ".git").exists():
+        sys.exit(t("secrev.not_git", repo=repo))
+    if len(args) > 1:
+        rng = args[1].split()
+    elif git_out(repo, "rev-parse", "-q", "--verify", "refs/tags/deployed"):
+        rng = ["deployed..HEAD"]
+    elif git_out(repo, "rev-parse", "-q", "--verify", "@{u}"):     # ветка без существующей upstream-ветки (пустой клон) — не сюда
+        rng = ["@{u}..HEAD"]
+    else:
+        rng = ["HEAD", "--not", "--remotes"]
+
+    commits = git(repo, "rev-list", *rng).split()
+    if not commits:
+        sys.exit(t("secrev.nothing"))
+    reasons = why_public(repo)
+    if not reasons and not force:
+        sys.exit(t("secrev.not_public"))
+
+    now = datetime.now().astimezone()
+    tid = now.strftime("%Y%m%d-%H%M%S") + "-pm-01"
+    pkg = REVIEW_DIR / tid
+    pkg.mkdir(parents=True, exist_ok=False)
+    try:
+        return _make_package(repo, args, rng, commits, reasons, now, tid, pkg)
+    except BaseException:                       # не оставлять пустую или недописанную папку пакета
+        shutil.rmtree(pkg, ignore_errors=True)
+        raise
+
+
+def _make_package(repo, args, rng, commits, reasons, now, tid, pkg):
+    oldest, newest = commits[-1], commits[0]
+    base = git_out(repo, "rev-parse", "-q", "--verify", f"{oldest}^") or None      # у корневого коммита родителя нет
+    log_range = [f"{base}..{newest}"] if base else [newest]
+    patch = git(repo, "log", "-p", "--reverse", "--format=commit %H%nAuthor: %an%nDate: %ad%n%n%B", *log_range)
+    (pkg / "changes.patch").write_text(patch, encoding="utf-8")
+    files = git(repo, "diff", "--stat=200", f"{base or EMPTY_TREE}..{newest}")
+    (pkg / "files.txt").write_text(files, encoding="utf-8")
+
+    task = {
+        "id": tid,
+        "from": "coo",
+        "to": "security",
+        "type": "security-review",
+        "created_at": now.isoformat(timespec="seconds"),
+        "status": "pending",
+        "instruction": i18n.tl(_agent_lang("security"), "secrev.instruction", name=repo.name, n=len(commits)),
+        "payload": {
+            "repo": str(repo),
+            "range": " ".join(rng),
+            "commits": len(commits),
+            "patch": str(pkg / "changes.patch"),
+            "files": str(pkg / "files.txt"),
+            "why_public": reasons or ["force"],
+        },
+    }
+    try:
+        taskstore.open_store().create(task)
+    except taskstore.TaskError as exc:
+        sys.exit(t("secrev.not_created", id=tid, exc=exc))
+    print(t("secrev.created", id=tid, name=repo.name, n=len(commits), reasons=", ".join(reasons or ["force"])))
+    print(t("secrev.package", path=pkg))
+
+
+if __name__ == "__main__":
+    main()

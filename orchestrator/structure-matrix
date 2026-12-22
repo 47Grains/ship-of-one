@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Перестроить матрицу «агент × репозиторий» в company/structure.html из реестра agents/.
+
+    orchestrator/structure-matrix
+
+П — правит свой репозиторий; Ч — читает (sees, extra_read_dirs других агентов);
+Ч+ — читает и пишет в подпапку (writes_outside); пусто — нет доступа.
+Строка: ⏸ — на паузе; 🔒 — песочница (запрет на уровне системы).
+Меняет только таблицу между <table> и </table> в разделе «Права».
+"""
+import html
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from company import company_root, setting  # noqa: E402  экземпляр компании и её настройки
+import i18n  # noqa: E402
+from i18n import t  # noqa: E402  тексты — orchestrator/locales, ключи matrix.*
+
+# Консоль Windows (cp1251/cp866) не знает части символов — печатаем в utf-8, не падаем на значках
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+ROOT = company_root()
+PAGE = ROOT / "company" / "structure.html"
+HOME = str(Path.home())
+
+
+def norm(p):
+    return str(Path(p.replace("~", HOME, 1)).resolve())
+
+
+def main():
+    agents = []
+    for f in sorted((ROOT / "agents").glob("*.json")):
+        e = json.loads(f.read_text(encoding="utf-8"))
+        if e.get("status") in ("active", "paused"):
+            agents.append(e)
+    agents.sort(key=lambda e: e.get("order", 99))
+    by_name = {e["name"]: e for e in agents}
+
+    cols, owners = [], {}
+    for e in agents:
+        r = norm(e["repo"])
+        if r not in owners:
+            cols.append(r)
+            owners[r] = []
+        owners[r].append(e["name"])
+
+    names = setting("structure_labels", {})   # подписи колонок — настройка компании
+
+    def label(r):
+        return names.get(Path(r).name, Path(r).name)
+
+    head = "".join(f'<th scope="col"><span>{html.escape(label(r))}</span></th>' for r in cols)
+    rows = []
+    for e in agents:
+        own = norm(e["repo"])
+        reads = {norm(by_name[a]["repo"]) for a in e.get("sees", []) if a in by_name}
+        reads |= {norm(x) for x in e.get("extra_read_dirs", [])}
+        outside = [norm(x) for x in e.get("writes_outside", [])]
+        cells = []
+        for r in cols:
+            if r == own:
+                cells.append(f'<td class="e" title="{t("matrix.own.title")}">{t("matrix.own")}</td>')
+            elif any(o.startswith(r + "/") for o in outside):
+                cells.append(f'<td class="r" title="{t("matrix.rw.title")}">{t("matrix.rw")}</td>')
+            elif r in reads:
+                cells.append(f'<td class="r" title="{t("matrix.read.title")}">{t("matrix.read")}</td>')
+            else:
+                cells.append(f'<td class="n" title="{t("matrix.none.title")}"></td>')
+        marks = ("⏸ " if e.get("status") == "paused" else "") + ("🔒" if e.get("sandbox") else "")
+        tag = f' <span class="tag">{t("matrix.tag.review")}</span>' if e.get("review_repo_from_task") else ""
+        extra = [label(norm(x)) for x in e.get("extra_read_dirs", []) if norm(x) not in cols]
+        if extra:
+            tag += f' <span class="tag">{t("matrix.tag.reads", list=html.escape(", ".join(extra)))}</span>'
+        rows.append(f'<tr><th scope="row"><code>{e["name"]}</code> {marks}<small>{html.escape(e.get("role", ""))}</small>{tag}</th>'
+                    + "".join(cells) + "</tr>")
+    table = f"<table><thead><tr><th></th>{head}</tr></thead><tbody>" + "\n".join(rows) + "\n</tbody></table>"
+
+    zrows = []
+    for e in agents:
+        state = "⏸ " + t("matrix.paused") if e.get("status") == "paused" else t("matrix.working")
+        if e.get("sandbox"):
+            state += " · 🔒"
+        zrows.append(f'<tr><th scope="row"><code>{e["name"]}</code><small>{html.escape(e.get("role", ""))}</small></th>'
+                     f'<td class="z">{html.escape(e.get("project", ""))}</td>'
+                     f'<td class="z">{html.escape(e.get("notes", ""))}</td>'
+                     f'<td class="z">{state}</td></tr>')
+    zones = (f'<div class="scroll"><table class="zones"><thead><tr><th>{t("matrix.th.agent")}</th><th>{t("matrix.th.project")}</th>'
+             f'<th>{t("matrix.th.zone")}</th><th>{t("matrix.th.state")}</th></tr></thead><tbody>'
+             + "\n".join(zrows) + "\n</tbody></table></div>")
+
+    page = PAGE.read_text(encoding="utf-8")
+    za, zb = page.index("<!--zones-->") + len("<!--zones-->"), page.index("<!--/zones-->")
+    page = page[:za] + zones + page[zb:]
+    # заголовок раздела в странице — на языке компании; находим его на любом из языков (нет ни одного — ValueError, как раньше)
+    anchors = [f"<h2>{a}</h2>" for a in i18n.variants("matrix.anchor")]
+    start = page.index(next((a for a in anchors if a in page), anchors[0]))
+    a = page.index("<table>", start)
+    b = page.index("</table>", a) + len("</table>")
+    PAGE.write_text(page[:a] + table + page[b:], encoding="utf-8")
+    print(t("matrix.done", agents=len(agents), repos=len(cols)))
+
+
+if __name__ == "__main__":
+    main()

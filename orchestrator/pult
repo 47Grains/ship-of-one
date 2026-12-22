@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Пульт — значок демона у часов (Mac — SwiftBar в строке меню, Windows — трей), для одной машины без шины.
+
+    orchestrator/pult              поставить
+    orchestrator/pult --check      только показать, стоит ли
+    orchestrator/pult --remove     снять (Mac: плагин и env.sh из ~/.company-tray; Windows: задача «Company daemon tray»)
+    orchestrator/pult --dry-run    показать, что было бы сделано, ничего не меняя
+
+Mac: нужен SwiftBar (brew install --cask swiftbar). Нет его — команда ничего не ставит, объясняет, что сделать, и
+завершается с кодом 0: установка компании из-за этого не прерывается (Пульт — удобство, не условие работы демона).
+Windows: запускает tray/windows/install-tray.ps1 — задача Планировщика «Company daemon tray» (трей при входе) и сторож
+демона «Company daemon watchdog». Ничего про шину, вторую машину и ORCH_BUS ни там, ни там не нужно.
+
+Для тестов: --platform mac|windows подменяет систему; ORCH_SERVICE_CALLS=off — SwiftBar и Планировщик не трогаются
+(на Mac плагин всё равно записывается); ORCH_SWIFTBAR_APP — путь к «SwiftBar.app» вместо стандартных мест (задан, но папки нет — SwiftBar «не найден»).
+Код выхода: 0 — сделано, пропущено с объяснением или стоит; 1 — не стоит (--check) или не получилось.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from i18n import t  # noqa: E402  тексты — orchestrator/locales, ключи pult.*
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
+MAC_INSTALL = HERE / "tray" / "mac" / "install.sh"
+WIN_INSTALL = HERE / "tray" / "windows" / "install-tray.ps1"
+WIN_TASK = "Company daemon tray"
+NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def calls_enabled():
+    return os.environ.get("ORCH_SERVICE_CALLS", "on").lower() != "off"
+
+
+def swiftbar_app():
+    forced = os.environ.get("ORCH_SWIFTBAR_APP")
+    cands = [forced] if forced is not None else ["/Applications/SwiftBar.app", str(Path.home() / "Applications" / "SwiftBar.app")]
+    return next((c for c in cands if c and Path(c).is_dir()), None)
+
+
+def tray_dir():
+    return Path.home() / ".company-tray"
+
+
+def plugin_file():
+    return tray_dir() / "plugins" / "company-daemon.10s.sh"
+
+
+# ---------------------------------------------------------------- Mac
+
+def mac_install(dry):
+    app = swiftbar_app()
+    if not app:
+        print(t("pult.skip.no_swiftbar"))
+        print("  " + t("pult.skip.how"))
+        return 0
+    if dry:
+        print("[--dry-run] " + t("pult.dry.found", app=app, cmd=f"bash {MAC_INSTALL}"))
+        print("[--dry-run] " + t("pult.dry.plugin", path=plugin_file()))
+        return 0
+    p = subprocess.run(["bash", str(MAC_INSTALL)], text=True, encoding="utf-8", errors="replace")
+    return 0 if p.returncode == 0 else 1
+
+
+def mac_check():
+    f = plugin_file()
+    if not f.is_file():
+        print(t("pult.check.no") if swiftbar_app() else t("pult.check.no_app"))
+        return 1
+    print(t("pult.check.yes", path=f) if swiftbar_app() else t("pult.check.yes_no_app", path=f))
+    return 0
+
+
+def mac_remove(dry):
+    targets = [plugin_file(), tray_dir() / "env.sh"]
+    for target in targets:
+        if dry:
+            print("[--dry-run] " + t("pult.remove.would", path=target))
+        elif target.exists():
+            target.unlink()
+            print(t("pult.remove.done", path=target))
+    if not dry:
+        for d in (tray_dir() / "plugins", tray_dir()):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        print(t("pult.remove.finished"))
+    return 0
+
+
+# ---------------------------------------------------------------- Windows
+
+def powershell():
+    return shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+
+
+def win_install(dry):
+    cmd = [powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(WIN_INSTALL)]
+    if dry or not calls_enabled():
+        print(("[--dry-run] " if dry else "[ORCH_SERVICE_CALLS=off] ") + t("pult.win.would_run", cmd=" ".join(cmd)))
+        return 0
+    p = subprocess.run(cmd, text=True, encoding="utf-8", errors="replace")
+    if p.returncode != 0:
+        print(t("pult.win.install_failed", code=p.returncode))
+    return 0 if p.returncode == 0 else 1
+
+
+def win_check():
+    if not calls_enabled():
+        print("[ORCH_SERVICE_CALLS=off] " + t("pult.win.no_schtasks"))
+        return 1
+    p = subprocess.run(["schtasks", "/Query", "/TN", WIN_TASK], capture_output=True, creationflags=NOWIN)
+    print(t("pult.win.check_yes" if p.returncode == 0 else "pult.win.check_no", task=WIN_TASK))
+    return 0 if p.returncode == 0 else 1
+
+
+def win_remove(dry):
+    if dry or not calls_enabled():
+        print(("[--dry-run] " if dry else "[ORCH_SERVICE_CALLS=off] ") + t("pult.win.remove_would", cmd=f"schtasks /Delete /TN \"{WIN_TASK}\" /F"))
+        return 0
+    subprocess.run(["schtasks", "/End", "/TN", WIN_TASK], capture_output=True, creationflags=NOWIN)
+    p = subprocess.run(["schtasks", "/Delete", "/TN", WIN_TASK, "/F"], capture_output=True, creationflags=NOWIN)
+    print(t("pult.win.removed" if p.returncode == 0 else "pult.win.was_not", task=WIN_TASK))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=t("pult.help.description"))
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--check", action="store_true", help=t("svc.help.check"))
+    g.add_argument("--remove", action="store_true", help=t("pult.help.remove"))
+    ap.add_argument("--dry-run", action="store_true", help=t("svc.help.dry_run"))
+    ap.add_argument("--platform", choices=("mac", "windows"), help=t("svc.help.platform"))
+    a = ap.parse_args(argv)
+    plat = a.platform or ("windows" if os.name == "nt" else "mac" if sys.platform == "darwin" else None)
+    if plat is None:
+        sys.exit(t("pult.unsupported", platform=sys.platform))
+    if a.check:
+        return mac_check() if plat == "mac" else win_check()
+    if a.remove:
+        return mac_remove(a.dry_run) if plat == "mac" else win_remove(a.dry_run)
+    return mac_install(a.dry_run) if plat == "mac" else win_install(a.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

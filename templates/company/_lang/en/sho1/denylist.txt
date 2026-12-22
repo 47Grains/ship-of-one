@@ -1,0 +1,2 @@
+# Words of your company and projects that must not appear in the framework code (one regular expression per line).
+# Only needed by whoever edits the framework itself; while the list is empty, the separation check searches for nothing.

@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Реестр агентов компании: agents/<имя>.json.
+
+  orchestrator/agent list                 кто есть: роль, проект, папка
+  orchestrator/agent check                проверить реестр (папки, ссылки, inbox)
+  orchestrator/agent check --json         то же одним JSON-объектом {"ok": true|false, "problems": ["…"]}; код выхода тот же
+  orchestrator/agent show <имя>           настройки агента
+  orchestrator/agent new <имя> --role "…" --project "…" --repo <путь> [опции]
+      --sees a,b          чьи репозитории читает (по умолчанию — ничьи); правит только свой
+      --build-tools "…"   разрешённые команды (правила --allowedTools)
+      --test-hint "…"     как агенту проверять работу в лимит 10 минут
+      --branch mac        рабочая ветка
+      --notes "…"         одна строка: что делает, что нельзя
+      --language ru|en|uk язык общения агента: на нём он пишет отчёты, итоги и вопросы (поле language в agents/<имя>.json);
+                          не задан — язык компании
+  orchestrator/agent retire <имя>         вывести из работы (status: retired)
+  orchestrator/agent pause <имя>…         пауза: задачи ждут, репозиторий виден остальным
+  orchestrator/agent resume <имя>…        снять паузу
+
+Демон перечитывает реестр перед каждым проходом: перезапуск не нужен.
+new создаёт файл агента, папку inbox и строку в таблице агентов CLAUDE.md (нет файла или таблицы — создаёт их).
+Папка проекта должна быть git-репозиторием (корнем), иначе — ошибка, и ничего не создаётся.
+Хук безопасности (pre-push) ставится в репозиторий агента; свой хук проекта не перезаписывается — выводится,
+как совместить. Нет gitleaks — предупреждение. Проект не переделывается: в нём меняется только .git/hooks/pre-push.
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from company import company_root, setting  # noqa: E402  экземпляр компании и её настройки
+import taskstore  # noqa: E402  папки задач — только через него
+import repohook  # noqa: E402  проверка папки проекта и хук pre-push
+import i18n  # noqa: E402
+from i18n import t  # noqa: E402
+
+# Консоль Windows (cp1251/cp866) не знает части символов — печатаем в utf-8, не падаем на значках
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+ROOT = company_root()
+AGENTS = ROOT / "agents"
+MACHINE = os.environ.get("ORCH_MACHINE", "windows" if os.name == "nt" else "mac")   # как у демона
+_STORE = []
+
+
+def store():
+    """Хранилище задач — открывается при первом обращении: `agent list`, а также отказ до записи (не git и т. п.)
+    ничего не создают в папке компании."""
+    if not _STORE:
+        _STORE.append(taskstore.open_store(machine=MACHINE))
+    return _STORE[0]
+
+
+WIN_COMPANY = setting("windows_agents_dir", "C:/company")  # папка новых агентов на Windows (настройка компании)
+CLAUDE_MD = ROOT / "CLAUDE.md"
+SKILLS_HIRING = ROOT / "company" / "skills-hiring.md"   # есть не у каждой компании
+HOME = os.path.expanduser("~")
+
+
+def load_all():
+    out = {}
+    for f in sorted(AGENTS.glob("*.json")):
+        out[f.stem] = json.loads(f.read_text(encoding="utf-8"))
+    return out
+
+
+def expand(p):
+    return Path(os.path.expanduser(p))
+
+
+def short(p):
+    s = str(Path(p).expanduser().resolve())
+    return s.replace(HOME, "~", 1) if s.startswith(HOME) else s
+
+
+def cmd_list(_):
+    for name, e in sorted(load_all().items(), key=lambda kv: kv[1].get("order", 10**6)):
+        mark = "" if e.get("status", "active") == "active" else f" [{e['status']}]"
+        print(f"{name:15} {e.get('role', '—'):30} {e.get('project', '—'):32} {e['repo']}{mark}")
+
+
+def cmd_show(a):
+    f = AGENTS / f"{a.name}.json"
+    if not f.exists():
+        sys.exit(t("agentcli.err.no_agent", name=a.name))
+    print(f.read_text(encoding="utf-8"))
+
+
+def language_ok(value):
+    """Поле language записи реестра: ru, en или uk (регистр и пробелы по краям не важны — как у i18n)."""
+    return isinstance(value, str) and value.strip().lower() in i18n.LANGS
+
+
+def check():
+    problems = []
+    agents = load_all()
+    for name, e in agents.items():
+        if e.get("name") != name:
+            problems.append(t("agentcli.problem.name", name=name, value=repr(e.get('name'))))
+        for k in ("role", "project", "repo"):
+            if not e.get(k):
+                problems.append(t("agentcli.problem.no_field", name=name, field=k))
+        if e.get("status", "active") not in ("active", "paused"):
+            continue
+        local = e.get("machine", "mac") == MACHINE
+        if e.get("machine", "mac") not in ("mac", "windows"):
+            problems.append(t("agentcli.problem.machine", name=name, value=repr(e.get('machine'))))
+        if "language" in e and not language_ok(e["language"]):
+            problems.append(t("agentcli.problem.language", name=name, value=repr(e["language"])))
+        if local and not expand(e.get("repo", "")).is_dir():
+            problems.append(t("agentcli.problem.no_dir", name=name, dir=e.get('repo')))
+        sees = e.get("sees", [])
+        if sees != "*":
+            for s in sees:
+                if s not in agents:
+                    problems.append(t("agentcli.problem.sees_missing", name=name, agent=s))
+        if sees == "*":
+            problems.append(t("agentcli.problem.sees_star", name=name))
+        if "read_only" in e:
+            problems.append(t("agentcli.problem.read_only", name=name))
+        for d in e.get("extra_read_dirs", []):
+            if local and not expand(d).exists():
+                problems.append(t("agentcli.problem.no_dir", name=name, dir=d))
+        if local and not store().has_agent(name):
+            problems.append(t("agentcli.problem.no_inbox", name=name))
+        if f"| `{name}` |" not in (CLAUDE_MD.read_text(encoding="utf-8") if CLAUDE_MD.exists() else ""):
+            problems.append(t("agentcli.problem.no_claude_row", name=name))
+    orders = [e.get("order") for e in agents.values()]
+    if len(orders) != len(set(orders)):
+        problems.append(t("agentcli.problem.order_dup"))
+    return problems
+
+
+def cmd_check(a):
+    problems = check()
+    if a.json:
+        # для doctor и скриптов: один объект, тексты проблем — на языке процесса; код выхода как в обычном режиме
+        print(json.dumps({"ok": not problems, "problems": problems}, ensure_ascii=False))
+        sys.exit(1 if problems else 0)
+    for p in problems:
+        print("✗", p)
+    print(t("agentcli.check.ok") if not problems else t("agentcli.check.problems", n=len(problems)))
+    sys.exit(1 if problems else 0)
+
+
+def cmd_new(a):
+    name = a.name
+    if not taskstore._AGENT.match(name):
+        sys.exit(t("agentcli.err.bad_name", name=repr(name)))
+    f = AGENTS / f"{name}.json"
+    if f.exists():
+        sys.exit(t("agentcli.err.exists", name=name, file=f))
+    if a.language is not None and not language_ok(a.language):
+        sys.exit(t("agentcli.err.language", value=repr(a.language)))
+    machine = a.machine or MACHINE
+    remote = machine != MACHINE
+    if remote and machine == "windows" and not a.repo.replace("\\", "/").lower().startswith(WIN_COMPANY.lower()):
+        print(t("agentcli.new.win_reminder", dir=WIN_COMPANY))
+    repo = Path(a.repo) if remote else expand(a.repo).resolve()
+    if not remote:
+        # Всё проверяем ДО первой записи: не git-репозиторий — понятная ошибка, ничего не создано
+        if not repo.is_dir():
+            sys.exit(t("agentcli.err.no_dir", dir=repo))
+        top, err = repohook.require_git_repo(repo)
+        if err:
+            sys.exit(err)
+        repo = top
+    agents = load_all()
+    sees = "*" if a.sees == "*" else [s for s in (a.sees or "").split(",") if s]
+    if sees == "*":
+        sys.exit(t("agentcli.err.sees_star"))
+    for s in sees:
+        if s not in agents:
+            sys.exit(t("agentcli.err.no_agent", name=s))
+    entry = {
+        "name": name,
+        "order": max([e.get("order", 0) for e in agents.values()] + [0]) + 1,
+        "role": a.role,
+        "project": a.project,
+        "provider": "anthropic",
+        "status": "active",
+        "repo": a.repo if remote else short(repo),
+        "sees": sees,
+    }
+    if machine != "mac":
+        entry["machine"] = machine
+    if a.branch:
+        entry["branch"] = a.branch
+    entry["build_tools"] = a.build_tools or ""
+    if a.test_hint:
+        entry["test_hint"] = a.test_hint
+    if a.notes:
+        entry["notes"] = a.notes
+    if a.language is not None:
+        entry["language"] = a.language.strip().lower()
+    AGENTS.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if not remote:
+        store().ensure_agent(name)
+    add_claude_row(entry)
+    if not remote:
+        status, msg = repohook.install_pre_push(repo)
+        print(("" if status != "skipped" else "! ") + msg)
+        if repohook.gitleaks_missing():
+            print(t("agentcli.new.no_gitleaks"))
+    else:
+        print(t("agentcli.new.remote", machine=machine))
+    print(t("agentcli.new.created", name=name, file=f.relative_to(ROOT)))
+    print(t("agentcli.new.daemon_picks_up"))
+    if SKILLS_HIRING.exists():
+        print(t("agentcli.new.next_plugins", name=name))
+    problems = [p for p in check() if p.startswith(f"{name}:")]
+    for p in problems:
+        print("✗", p)
+
+
+def add_claude_row(e):
+    """Строка агента в таблицу CLAUDE.md. Нет файла или таблицы — создаёт (свежая компания)."""
+    text = CLAUDE_MD.read_text(encoding="utf-8") if CLAUDE_MD.exists() else t("agentcli.claude.title") + "\n"
+    lines = text.split("\n")
+    row = (f"| `{e['name']}` | {Path(expand(e['repo'])).name} | `{expand(e['repo'])}` | "
+           f"{e['role']}: {e.get('notes', e['project'])} | [agents/{e['name']}.json](agents/{e['name']}.json) |")
+    rows = [i for i, l in enumerate(lines) if l.startswith("| `")]
+    if rows:   # после последней строки таблицы агентов: начинается с «| `»
+        lines.insert(max(rows) + 1, row)
+    else:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += ["", t("agentcli.claude.agents_heading"), "", *t("agentcli.claude.table_head").split("\n"), row, ""]
+    CLAUDE_MD.write_text("\n".join(lines), encoding="utf-8")
+
+
+def cmd_retire(a):
+    f = AGENTS / f"{a.name}.json"
+    if not f.exists():
+        sys.exit(t("agentcli.err.no_agent", name=a.name))
+    e = json.loads(f.read_text(encoding="utf-8"))
+    e["status"] = "retired"
+    f.write_text(json.dumps(e, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(t("agentcli.retire.done", name=a.name))
+
+
+def set_state(names, state):
+    for n in names:
+        f = AGENTS / f"{n}.json"
+        if not f.exists():
+            sys.exit(t("agentcli.err.no_agent", name=n))
+        e = json.loads(f.read_text(encoding="utf-8"))
+        e["status"] = state
+        f.write_text(json.dumps(e, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"{n}: status {state}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=t("agentcli.help.description"),
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list").set_defaults(fn=cmd_list)
+    p = sub.add_parser("check")
+    p.add_argument("--json", action="store_true", help=t("agentcli.help.check_json"))
+    p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("show"); p.add_argument("name"); p.set_defaults(fn=cmd_show)
+    p = sub.add_parser("retire"); p.add_argument("name"); p.set_defaults(fn=cmd_retire)
+    p = sub.add_parser("pause"); p.add_argument("names", nargs="+")
+    p.set_defaults(fn=lambda a: set_state(a.names, "paused"))
+    p = sub.add_parser("resume"); p.add_argument("names", nargs="+")
+    p.set_defaults(fn=lambda a: set_state(a.names, "active"))
+    p = sub.add_parser("new")
+    p.add_argument("name")
+    p.add_argument("--role", required=True)
+    p.add_argument("--project", required=True)
+    p.add_argument("--repo", required=True)
+    p.add_argument("--machine", choices=("mac", "windows"), default=None,
+                   help=t("agentcli.help.machine"))
+    for opt in ("--sees", "--build-tools", "--test-hint", "--branch", "--notes"):
+        p.add_argument(opt)
+    p.add_argument("--language", default=None, metavar="ru|en|uk", help=t("agentcli.help.language"))
+    p.set_defaults(fn=cmd_new)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

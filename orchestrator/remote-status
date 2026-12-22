@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Состояние демона другой машины по сводке в шине (status/<машина>.json).
+
+    orchestrator/remote-status [windows]      сводка: жив ли, кто работает, очередь, хвост журнала
+
+Сводку пишет демон той машины при изменении и не реже раза в 15 минут;
+старше 20 минут — демон или машина не работают.
+"""
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from company import company_root  # noqa: E402
+from i18n import t  # noqa: E402  тексты — orchestrator/locales, ключи rs.*
+
+# Консоль Windows (cp1251/cp866) не знает части символов — печатаем в utf-8, не падаем на значках
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+BUS = Path(os.environ.get("ORCH_BUS", company_root().parent / "company-bus"))
+machine = sys.argv[1] if len(sys.argv) > 1 else "windows"
+subprocess.run(["git", "-C", str(BUS), "pull", "-q", "--rebase", "--autostash"], capture_output=True)
+f = BUS / "status" / f"{machine}.json"
+if not f.exists():
+    sys.exit(t("rs.no_summary", machine=machine))
+s = json.loads(f.read_text(encoding="utf-8"))
+age = (datetime.now().astimezone() - datetime.fromisoformat(s["updated"])).total_seconds() / 60
+print(t("rs.head", machine=machine, updated=s["updated"], age=f"{age:.0f}",
+        state=t("rs.alive") if age <= 20 else t("rs.dead")))
+print(t("rs.agents", agents=", ".join(s["agents"]) or "—") + (t("rs.paused", paused=", ".join(s["paused"])) if s["paused"] else ""))
+print(t("rs.running", list=", ".join(f"{r['agent']} ({r['task']})" for r in s["running"]) or t("rs.nobody")))
+print(t("rs.queue", list=", ".join(f"{a} {n}" for a, n in s["queue"].items()) or t("rs.empty")))
+print(t("rs.log"))
+for line in s["log_tail"]:
+    print("  " + line)

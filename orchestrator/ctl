@@ -1,0 +1,145 @@
+#!/bin/bash
+# Управление демоном автоподхвата задач.
+#
+#   orchestrator/ctl start     запустить фоном
+#   orchestrator/ctl stop      остановить
+#   orchestrator/ctl status    работает или нет, очередь, хвост журнала
+#   orchestrator/ctl logs [N]  последние N строк журнала (по умолчанию 30)
+#   orchestrator/ctl check     холостой проход: что сделал бы, ничего не трогая
+#
+# Демон сам не даёт запустить себя дважды (lock-файл), поэтому повторный
+# start безопасен.
+
+set -uo pipefail
+
+FW="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"        # фреймворк Ship of One (код)
+ROOT="$(python3 "$FW/orchestrator/company.py")" || exit 1     # экземпляр компании
+DAEMON="$FW/orchestrator/daemon.py"
+LOG="$ROOT/orchestrator/daemon.log"
+LOCK="$ROOT/orchestrator/daemon.lock"
+PATTERN="orchestrator/daemon.py"
+# Тексты — из каталогов orchestrator/locales (ключи ctl.*); нет python — виден сам ключ
+T() { python3 "$FW/orchestrator/i18n.py" get "$@" 2>/dev/null || echo "$1"; }
+
+running_pid() { pgrep -f "$PATTERN" | head -1; }
+
+# Автозапуск через launchd (orchestrator/autostart): служба сама поднимает упавший демон, поэтому «стоп» должен
+# выгрузить её, а «старт» — загрузить. Нет файла службы — всё как раньше.
+LABEL="com.shipofone.daemon"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+svc_loaded() { [ -f "$PLIST" ] && [ "${ORCH_SERVICE_CALLS:-on}" != off ] && launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; }
+
+queue() {
+    # открытые задачи (pending, processing, manual, blocked) — из хранилища задач, не из папок
+    local out
+    out="$(python3 "$FW/orchestrator/tasks" list --open 2>&1)"
+    if [ "$out" = "$(T tasks.list.empty)" ] || [ -z "$out" ]; then
+        echo "  $(T ctl.queue.empty)"
+    else
+        printf '%s\n' "$out" | sed 's/^/  /'
+    fi
+}
+
+case "${1:-status}" in
+    start)
+        pid="$(running_pid)"
+        if [ -n "$pid" ]; then
+            T ctl.already pid="$pid"
+            exit 0
+        fi
+        if [ -f "$PLIST" ] && [ "${ORCH_SERVICE_CALLS:-on}" != off ] && ! svc_loaded; then
+            launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && sleep 2 && pid="$(running_pid)"
+            [ -n "$pid" ] && { T ctl.started_launchd pid="$pid"; exit 0; }
+        fi
+        # демон пишет журнал сам; stdout в тот же файл дал бы дубли строк
+        nohup python3 "$DAEMON" >/dev/null 2>&1 &
+        sleep 1
+        pid="$(running_pid)"
+        if [ -n "$pid" ]; then
+            T ctl.started pid="$pid"
+        else
+            T ctl.start_failed
+            tail -10 "$LOG" 2>/dev/null
+            exit 1
+        fi
+        ;;
+
+    stop)
+        # служба launchd перезапустила бы остановленный демон — сначала выгружаем её (при входе загрузится снова)
+        svc_loaded && launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null && T ctl.launchd_unloaded
+        pid="$(running_pid)"
+        if [ -z "$pid" ]; then
+            T ctl.not_running
+            rm -f "$LOCK"
+            exit 0
+        fi
+        # SIGINT, чтобы демон снял свой lock-файл сам
+        kill -INT "$pid" 2>/dev/null
+        for _ in $(seq 1 20); do
+            sleep 0.5
+            [ -z "$(running_pid)" ] && break
+        done
+        if [ -n "$(running_pid)" ]; then
+            kill -9 "$(running_pid)" 2>/dev/null
+            rm -f "$LOCK"
+            T ctl.killed pid="$pid"
+            # SIGKILL не дал демону убрать за собой — снимаем агентов сами
+            if pkill -f "claude -p .*auto-" 2>/dev/null; then
+                T ctl.orphans
+            fi
+        else
+            T ctl.stopped pid="$pid"
+        fi
+        ;;
+
+    status)
+        pid="$(running_pid)"
+        if [ -n "$pid" ]; then
+            T ctl.status.running pid="$pid"
+        else
+            T ctl.status.not_running
+            [ -f "$LOCK" ] && echo "  $(T ctl.status.orphan_lock)"
+        fi
+        echo
+        T ctl.status.open
+        queue
+        echo
+        T ctl.status.agents
+        # только pid, имя сессии и время работы: полная командная строка — это весь промпт
+        agents="$(pgrep -f "claude -p .*auto-" || true)"
+        if [ -n "$agents" ]; then
+            working="$(T ctl.status.working)"
+            for apid in $agents; do
+                name="$(ps -o command= -p "$apid" | grep -o 'auto-[0-9A-Za-z-]*' | head -1)"
+                printf '  pid %-7s %-36s %s %s\n' "$apid" "$name" "$working" "$(ps -o etime= -p "$apid" | tr -d ' ')"
+            done
+        else
+            echo "  $(T ctl.status.no_agents)"
+        fi
+        echo
+        T ctl.status.log
+        tail -10 "$LOG" 2>/dev/null | sed 's/^/  /' || echo "  $(T ctl.status.no_log)"
+        ;;
+
+    logs)
+        tail -"${2:-30}" "$LOG" 2>/dev/null || T ctl.no_log
+        ;;
+
+    check)
+        python3 "$DAEMON" --dry-run
+        ;;
+
+    help|'?'|-h|--help)
+        T ctl.help.head
+        printf '%-17s%s\n' "/daemon start" "$(T ctl.help.start)"
+        printf '%-17s%s\n' "/daemon stop" "$(T ctl.help.stop)"
+        printf '%-17s%s\n' "/daemon status" "$(T ctl.help.status)"
+        printf '%-17s%s\n' "/daemon logs" "$(T ctl.help.logs)"
+        printf '%-17s%s\n' "/daemon check" "$(T ctl.help.check)"
+        ;;
+
+    *)
+        T ctl.usage >&2
+        exit 2
+        ;;
+esac

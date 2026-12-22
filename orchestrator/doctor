@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Самодиагностика: что работает, а что надо донастроить.
+
+    orchestrator/doctor             таблица по разделам и итог; код выхода 0 — всё ок, 1 — есть предупреждения, 2 — ошибки
+    orchestrator/doctor --json      то же для индикатора и Пульта
+    orchestrator/doctor --fix       сначала починить безопасное (рабочие папки, первая копия базы), затем проверить
+    orchestrator/doctor --quick     быстрый проход без запуска claude и без проверки разделения (как у демона при старте)
+
+Компания — как у демона: ORCH_COMPANY или файл настроек машины. Сами проверки — в diagnose.py.
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8")
+    except (AttributeError, OSError):
+        pass
+
+import company  # noqa: E402
+import diagnose  # noqa: E402
+from i18n import t  # noqa: E402
+
+MARK = {"ok": "✓", "info": "·", "warn": "!", "error": "✗", "skip": "–"}
+WORD_KEYS = {"ok": "doctor.word.ok", "info": "doctor.word.info", "warn": "doctor.word.warn",
+             "error": "doctor.word.error", "skip": "doctor.word.skip"}
+VERDICT_KEYS = ("doctor.render.verdict_ok", "doctor.render.verdict_warn", "doctor.render.verdict_error")
+
+
+def render(checks, fixed):
+    lines = []
+    if fixed:
+        lines.append(t("doctor.render.fixed"))
+        lines += [f"  + {f}" for f in fixed]
+        lines.append("")
+    for section in diagnose.sections():
+        rows = [c for c in checks if c["section"] == section]
+        if not rows:
+            continue
+        lines.append(section)
+        for c in rows:
+            head = f"  {MARK[c['status']]} {t(WORD_KEYS[c['status']]):<9} {c['title']}"
+            detail = c["detail"].split("\n")
+            lines.append(head + (f" — {detail[0]}" if detail[0] else ""))
+            lines += [f"      {ln.strip()}" if ln.strip().startswith("·") else f"    {ln}" for ln in detail[1:]]
+            if c["action"]:
+                lines.append(f"      → {t('doctor.render.todo', action=c['action'])}")
+        lines.append("")
+    s = diagnose.summary(checks)
+    verdict = t(VERDICT_KEYS[s["exit"]])
+    lines.append(t("doctor.render.total", summary=diagnose.summary_line(s), verdict=verdict, ok=s["ok"]))
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=t("doctor.help.description"))
+    ap.add_argument("--json", action="store_true", help=t("doctor.help.json"))
+    ap.add_argument("--fix", action="store_true", help=t("doctor.help.fix"))
+    ap.add_argument("--quick", action="store_true", help=t("doctor.help.quick"))
+    a = ap.parse_args()
+    try:
+        root = company.company_root()
+    except SystemExit as exc:
+        msg = str(exc.code)
+        if a.json:
+            print(json.dumps({"summary": {"errors": 1, "warnings": 0, "ok": 0, "exit": 2},
+                              "checks": [diagnose.chk(t("diag.section.company"), "company.root", "error",
+                                                      t("diag.company.root.title"), msg, t("doctor.nocompany.action"))]},
+                             ensure_ascii=False, indent=1))
+        else:
+            summary = diagnose.summary_line({"errors": 1, "warnings": 0})
+            print(f"{t('diag.section.company')}\n  {MARK['error']} {t(WORD_KEYS['error']):<9} {t('diag.company.root.title')} — {msg}\n\n"
+                  + t("doctor.nocompany.total", summary=summary, verdict=t(VERDICT_KEYS[2])))
+        sys.exit(2)
+    fixed = diagnose.apply_fixes(root) if a.fix else []
+    checks = diagnose.run_checks(root, quick=a.quick)
+    s = diagnose.summary(checks)
+    if a.json:
+        print(json.dumps({"company": str(root), "machine": diagnose.Ctx(root).machine, "fixed": fixed,
+                          "summary": s, "checks": checks}, ensure_ascii=False, indent=1))
+    else:
+        print(render(checks, fixed))
+    sys.exit(s["exit"])
+
+
+if __name__ == "__main__":
+    main()
